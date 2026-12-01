@@ -15,9 +15,11 @@ import { UserTenantService } from '../identity/user-tenant.service';
 import { normalizeEmail, UserService } from '../identity/user.service';
 import { AuthorizeRequestContextService } from '../oauth/authorize/authorize-request-context.service';
 import { AuditAction } from '../security/audit/audit-action.enum';
+import { MAILER, type Mailer } from '../mailer/mailer';
 import { MfaLoginService } from '../mfa/mfa-login.service';
 import { AuditService } from '../security/audit/audit.service';
 import { SessionService, type Session } from '../sessions/session.service';
+import { sendAccountLinkedNotice } from './account-linked-notice';
 import { buildAuthorizeUrl, exchangeCode, type ProviderIdentity } from './federation.client';
 import { FederationError } from './federation.errors';
 import {
@@ -121,6 +123,7 @@ export class FederationService {
     config: ConfigService,
     @InjectConnection() private readonly connection: Connection,
     private readonly mfaLogin: MfaLoginService,
+    @Inject(MAILER) private readonly mailer: Mailer,
   ) {
     this.issuer = config.getOrThrow<AppConfig>('app').issuer;
   }
@@ -437,6 +440,8 @@ export class FederationService {
       this.logger.warn('federation link failed: duplicate');
       return { kind: 'not_linked', ...signedIn };
     }
+    // D104.2: the identity is attached => notify now, before an audit failure could skip it.
+    sendAccountLinkedNotice(this.users, this.mailer, this.issuer, pending.userId, pending.provider);
     await this.audit.record({
       actorType: 'user',
       actorId: pending.userId,

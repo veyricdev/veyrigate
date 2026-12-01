@@ -11,6 +11,8 @@ import { FederatedIdentityService } from '../identity/federated-identity.service
 import { DuplicateError } from '../identity/identity.errors';
 import { DEFAULT_TENANT_ID } from '../identity/tenant.service';
 import { UserService } from '../identity/user.service';
+import { sendAccountLinkedNotice } from '../federation/account-linked-notice';
+import type { ProviderName } from '../federation/providers';
 import { MAILER, type Mailer } from '../mailer/mailer';
 import { mfaLockedMessage } from '../mailer/templates';
 import { AuditAction } from '../security/audit/audit-action.enum';
@@ -363,6 +365,9 @@ export class MfaLoginService {
         } else {
           await this.identities.link({ ...link, emailVerified: true });
           linked = link;
+          // D104.2 (DEBT-719): attached => notify the owner (fire-and-forget, never fails the flow).
+          const provider = link.provider as ProviderName; // server-written from the pending link
+          sendAccountLinkedNotice(this.users, this.mailer, this.issuer, userId, provider);
         }
       } catch (err) {
         if (!(err instanceof DuplicateError)) {

@@ -174,12 +174,166 @@ describe("production session Redis: rediss:// + ACL username (D97.22, DEBT-280)"
   });
 });
 
+// Run 104 (D104.8/9, DEBT-701): session Redis through Sentinel.
+const SENTINEL_NAMES = [
+  "SESSION_REDIS_SENTINELS",
+  "SESSION_REDIS_SENTINEL_MASTER",
+  "SESSION_REDIS_SENTINEL_PASSWORD",
+  "SESSION_REDIS_USERNAME",
+  "SESSION_REDIS_PASSWORD",
+  "SESSION_REDIS_DB",
+  "SESSION_REDIS_TLS",
+];
+
+describe("session Redis Sentinel mode (D104.8/9, DEBT-701)", () => {
+  // Built at run time (gitleaks): every value below is checked absent from the error and the log.
+  const pw = "canary-" + "p".repeat(20);
+  const { SESSION_REDIS_URL: _url, ...noUrl } = valid;
+  const sentinel = {
+    ...noUrl,
+    SESSION_REDIS_SENTINELS: "sentinel-1.canary-host:26379, [fd00::3]:26380",
+    SESSION_REDIS_SENTINEL_MASTER: "mymaster",
+  };
+  const { SESSION_REDIS_URL: _purl, ...prodNoUrl } = prod;
+  const prodSentinel = {
+    ...prodNoUrl,
+    SESSION_REDIS_SENTINELS: "sentinel-1.canary-host:26379",
+    SESSION_REDIS_SENTINEL_MASTER: "mymaster",
+    SESSION_REDIS_USERNAME: "fea",
+    SESSION_REDIS_PASSWORD: pw,
+    SESSION_REDIS_TLS: "true",
+  };
+  const noValue = (err: Error) => {
+    const out = err.message + logged.join("\n");
+    expect(out).not.toContain(pw);
+    expect(out).not.toContain("canary-host");
+  };
+
+  it("dev: SENTINELS + master => parsed list (IPv6 in brackets), db/TLS left unset", () => {
+    const env = parseServerEnv(sentinel);
+    expect(env.SESSION_REDIS_SENTINELS).toEqual([
+      { host: "sentinel-1.canary-host", port: 26379 },
+      { host: "fd00::3", port: 26380 },
+    ]);
+    expect(env.SESSION_REDIS_SENTINEL_MASTER).toBe("mymaster");
+    expect(env.SESSION_REDIS_URL).toBeUndefined();
+    expect(env.SESSION_REDIS_DB).toBeUndefined();
+    expect(env.SESSION_REDIS_TLS).toBeUndefined();
+  });
+
+  it("dev: credentials, db and TLS are parsed", () => {
+    const env = parseServerEnv({
+      ...sentinel,
+      SESSION_REDIS_SENTINEL_PASSWORD: pw,
+      SESSION_REDIS_USERNAME: "fea",
+      SESSION_REDIS_PASSWORD: pw,
+      SESSION_REDIS_DB: "3",
+      SESSION_REDIS_TLS: "false",
+    });
+    expect(env).toMatchObject({ SESSION_REDIS_DB: 3, SESSION_REDIS_TLS: false, SESSION_REDIS_USERNAME: "fea" });
+  });
+
+  it("both SESSION_REDIS_URL and SESSION_REDIS_SENTINELS => refused, naming both", () => {
+    const err = errorOf({ ...sentinel, SESSION_REDIS_URL: `redis://fea:${pw}@localhost:6379/1` });
+    expect(err.message).toContain("SESSION_REDIS_URL: must not be set together with SESSION_REDIS_SENTINELS");
+    noValue(err);
+  });
+
+  it("neither => refused, naming both", () => {
+    expect(errorOf(noUrl).message).toContain(
+      "SESSION_REDIS_URL: set SESSION_REDIS_URL (standalone) or SESSION_REDIS_SENTINELS (Sentinel)",
+    );
+  });
+
+  it("SENTINELS without SESSION_REDIS_SENTINEL_MASTER => refused", () => {
+    const { SESSION_REDIS_SENTINEL_MASTER: _m, ...rest } = sentinel;
+    expect(errorOf(rest).message).toContain("SESSION_REDIS_SENTINEL_MASTER: is required with SESSION_REDIS_SENTINELS");
+  });
+
+  it("invalid master name => refused without the value", () => {
+    const err = errorOf({ ...sentinel, SESSION_REDIS_SENTINEL_MASTER: "canary-host master" });
+    expect(err.message).toContain("SESSION_REDIS_SENTINEL_MASTER: has an invalid format");
+    noValue(err);
+  });
+
+  it.each([`fea:${pw}@canary-host:1`, "canary-host", "canary-host:0", "canary-host:70000", "redis://canary-host:26379", "canary-host:26379,"])(
+    "SENTINELS %s => refused without the value",
+    (SESSION_REDIS_SENTINELS) => {
+      const err = errorOf({ ...sentinel, SESSION_REDIS_SENTINELS });
+      expect(err.message).toContain("SESSION_REDIS_SENTINELS: must be host:port[,host:port...]");
+      noValue(err);
+    },
+  );
+
+  it.each(SENTINEL_NAMES.filter((n) => n !== "SESSION_REDIS_SENTINELS"))(
+    "%s set without SENTINELS (URL mode) => refused, value not echoed",
+    (name) => {
+      const value = name === "SESSION_REDIS_DB" ? "1" : name === "SESSION_REDIS_TLS" ? "true" : pw;
+      const err = errorOf({ ...valid, [name]: value });
+      expect(err.message).toContain(`${name}: is only used with SESSION_REDIS_SENTINELS`);
+      noValue(err);
+    },
+  );
+
+  it.each([
+    ["SESSION_REDIS_DB", "-1", "must be a whole number >= 0"],
+    ["SESSION_REDIS_DB", "1.5", "must be a whole number >= 0"],
+    ["SESSION_REDIS_TLS", "yes", "must be true or false"],
+  ])("%s=%s => refused", (name, value, msg) => {
+    expect(errorOf({ ...sentinel, [name]: value }).message).toContain(`${name}: ${msg}`);
+  });
+
+  it("production: a complete Sentinel env with TLS true boots, no warning", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(parseServerEnv(prodSentinel).SESSION_REDIS_TLS).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("production: TLS false boots with one fixed warning", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(parseServerEnv({ ...prodSentinel, SESSION_REDIS_TLS: "false" }).SESSION_REDIS_TLS).toBe(false);
+    expect(warn.mock.calls).toEqual([["session Redis Sentinel without TLS: internal network only"]]);
+  });
+
+  it.each([
+    ["missing username", { SESSION_REDIS_USERNAME: undefined }, "SESSION_REDIS_USERNAME: must be an ACL username other than default in production"],
+    ["the default user", { SESSION_REDIS_USERNAME: "default" }, "SESSION_REDIS_USERNAME: must be an ACL username other than default in production"],
+    ["missing password", { SESSION_REDIS_PASSWORD: undefined }, "SESSION_REDIS_PASSWORD: is required in production"],
+    ["missing SESSION_REDIS_TLS", { SESSION_REDIS_TLS: undefined }, "SESSION_REDIS_TLS: must be set to true or false in production"],
+  ])("production: %s => refused", (_label, patch, msg) => {
+    const err = errorOf({ ...prodSentinel, ...patch });
+    expect(err.message).toContain(msg);
+    noValue(err);
+  });
+
+  it("the production rules also hold for a production build without NODE_ENV", () => {
+    vi.stubEnv("PROD", true);
+    try {
+      expect(errorOf({ ...prodSentinel, NODE_ENV: undefined, SESSION_REDIS_USERNAME: "default" }).message).toContain(
+        "SESSION_REDIS_USERNAME: must be an ACL username",
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("outside production the Sentinel ACL/TLS rules do not apply", () => {
+    expect(() => parseServerEnv({ ...sentinel, NODE_ENV: "development" })).not.toThrow();
+  });
+
+  it("schema errors and mode errors are listed together", () => {
+    const msg = errorOf({ ...noUrl, APP_URL: "nope" }).message;
+    expect(msg).toContain("APP_URL:");
+    expect(msg).toContain("SESSION_REDIS_URL: set SESSION_REDIS_URL");
+  });
+});
+
 describe("check:bundle name list stays in sync with the schema", () => {
   it("the regex check-bundle.mjs uses parses exactly the schema keys", () => {
     const src = readFileSync(new URL("../src/server/env.ts", import.meta.url), "utf8");
     const parsed = [...src.matchAll(/^\s{4}([A-Z][A-Z0-9_]+):/gm)].map((m) => m[1]);
     const keys = Object.keys(parseServerEnv(valid)).filter((k) => /^[A-Z]/.test(k));
-    expect(parsed.sort()).toEqual(NAMES.slice().sort());
-    expect(keys.sort()).toEqual(NAMES.slice().sort());
+    expect(parsed.sort()).toEqual([...NAMES, ...SENTINEL_NAMES].sort());
+    expect(keys.sort()).toEqual([...NAMES, ...SENTINEL_NAMES].sort());
   });
 });

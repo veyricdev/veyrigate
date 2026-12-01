@@ -25,6 +25,7 @@ import { join } from 'node:path';
 import { generateToken, sha256 } from '../src/common/crypto/crypto.util';
 import { deriveS256Challenge } from '../src/common/crypto/pkce.util';
 import { buildCsp } from '../src/common/http/csp';
+import { registry as metricsRegistry } from '../src/common/metrics/metrics';
 import { OAuthExceptionFilter } from '../src/common/filters/oauth-exception.filter';
 import { MODELS } from '../src/database/mongo/models';
 import { syncAllIndexes } from '../src/database/mongo/sync-indexes';
@@ -2471,6 +2472,186 @@ describe('Federation broker (run 32, B5.1/B5.2) on real Mongo + Redis + mock pro
         for (const l of logged) expect(l.includes(secret)).toBe(false);
         expect(audits.includes(secret)).toBe(false);
       }
+    });
+
+    // ---------------------------------------------------------------- run 104 T1 (D104.1–D104.6, DEBT-719)
+    describe('run 104 T1: notice mail when a sign-in method is attached (DEBT-719)', () => {
+      const SUBJECT = 'A new sign-in method was added to your account';
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      const noticesOf = (to?: string) =>
+        mails.filter((m) => m.subject === SUBJECT && (to === undefined || m.to === to));
+      /** Notices to `to`: waits up to 2 s for `expected`, then 150 ms more so a stray extra lands. */
+      async function notices(to: string, expected: number) {
+        for (const end = Date.now() + 2000; noticesOf(to).length < expected && Date.now() < end;) {
+          await sleep(10);
+        }
+        await sleep(150);
+        return noticesOf(to);
+      }
+      const authMailFailures = async () =>
+        (
+          await metricsRegistry.getSingleMetric('sso_background_write_failures_total')!.get()
+        ).values.find((v) => v.labels.what === 'auth_mail')?.value ?? 0;
+      const expectNotice = (m: MailMessage, secrets: string[]) => {
+        expect(m.text).toContain('Google');
+        expect(m.text).toMatch(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z \(UTC\)/);
+        expect(m.text).toContain(`${ISSUER}/account/sessions`);
+        expect(m.html).toContain(`<a href="${ISSUER}/account/sessions">`);
+        for (const s of secrets) {
+          expect(m.text).not.toContain(s);
+          expect(m.html).not.toContain(s);
+        }
+      };
+
+      it('(a) no MFA: exactly 1 notice to the account email; Google + UTC time + /account/sessions; no email / provider id', async () => {
+        const local = await localUser();
+        const leg = await linkLeg(local.email);
+        expect((await submitLink(leg, PASSWORD)).statusCode).toBe(303);
+        const sent = await notices(local.email, 1);
+        expect(sent).toHaveLength(1);
+        expectNotice(sent[0], [local.email, leg.sub, leg.link]);
+      });
+
+      it('(f) replay of POST /auth/link after success => still exactly 1 notice', async () => {
+        const local = await localUser();
+        const leg = await linkLeg(local.email);
+        expect((await submitLink(leg, PASSWORD)).statusCode).toBe(303);
+        expect(await notices(local.email, 1)).toHaveLength(1);
+        const replay = await app.inject({
+          method: 'POST',
+          url: '/auth/link',
+          cookies: { idp_link: leg.link, idp_fed: leg.fed, idp_csrf: 'x' },
+          payload: { _csrf: moduleRef.get(CsrfService).token('x'), password: PASSWORD },
+        });
+        expectFailedPage(replay);
+        expect(await notices(local.email, 2)).toHaveLength(1);
+      });
+
+      it('nothing linked => no notice: wrong password (b), email moved (j), duplicate (T33-4), new user provisioned', async () => {
+        const before = noticesOf().length;
+        const wrong = await localUser();
+        expectFailedPage(await submitLink(await linkLeg(wrong.email), 'not the password'));
+
+        const moved = await localUser();
+        const movedLeg = await linkLeg(moved.email);
+        await users.changeEmail(moved.sub, `${RUN}-moved104-${seq}@example.com`);
+        expectFailedPage(await submitLink(movedLeg, PASSWORD));
+
+        const a = await localUser();
+        const b = await localUser();
+        const sub = `${RUN}-dup104-${generateToken(6)}`;
+        const legFor = async (email: string) => {
+          const l = await socialLogin('google', (await rpAuthorize()).requestId, {
+            claims: { sub, email, auth_time: nowS() },
+          });
+          return { link: cookieOf(l.res, 'idp_link')!.value, fed: l.fed };
+        };
+        const legA = await legFor(a.email);
+        const legB = await legFor(b.email);
+        expect((await submitLink(legB, PASSWORD)).statusCode).toBe(303);
+        expect((await submitLink(legA, PASSWORD)).body).toContain(
+          'You are signed in, but the account could not be linked.',
+        );
+
+        const fresh = `${RUN}-new104-${generateToken(6)}`;
+        const prov = await socialLogin('google', (await rpAuthorize()).requestId, {
+          claims: { sub: fresh, email: `${fresh}@example.com`, auth_time: nowS() },
+        });
+        expect(prov.res.headers.location).toMatch(/^\/authorize\?request_id=/);
+
+        // Only the one real link (legB => b) sent a notice.
+        expect((await notices(b.email, 1)).length).toBe(1);
+        expect(
+          noticesOf()
+            .slice(before)
+            .map((m) => m.to),
+        ).toEqual([b.email]);
+      });
+
+      it('T1-1 MFA: 0 notice after POST /auth/link, 1 after the right TOTP; T1-6 replay => still 1', async () => {
+        const { local, ticket } = await mfaLinkLeg();
+        expect(await notices(local.email, 1)).toHaveLength(0);
+        expect((await finishMfa(ticket)).statusCode).toBe(303);
+        const sent = await notices(local.email, 1);
+        expect(sent).toHaveLength(1);
+        expectNotice(sent[0], [local.email]);
+        const replay = await postMfa(ticket, totpAt(MFA_SEED, totpStep(Date.now()) + 1));
+        expect(replay.headers.location).toBe('/login');
+        expect(await notices(local.email, 2)).toHaveLength(1);
+      });
+
+      it('T1-2 MFA with a recovery code => 1 notice', async () => {
+        const { local, ticket, codes } = await mfaLinkLeg();
+        expect((await postMfa(ticket, codes[0])).statusCode).toBe(303);
+        expect(await notices(local.email, 1)).toHaveLength(1);
+      });
+
+      it('MFA, nothing linked => no notice: T1-8 email moved, T1-9 duplicate, T1-13 link error', async () => {
+        const before = noticesOf().length;
+        const victim = await localUser();
+        const leg = await linkLeg(victim.email);
+        await users.changeEmail(victim.sub, `${RUN}-moved104m-${seq}@example.com`);
+        const other = await users.create({ email: victim.email, password: 'other password 456' });
+        await users.verifyEmail(other.sub);
+        await moduleRef.get(UserTenantService).addMembership(other.sub, DEFAULT_TENANT_ID);
+        await enrollNow(other.sub);
+        const res = await submitLink(leg, 'other password 456');
+        expect((await finishMfa(cookieOf(res, 'idp_mfa')!.value)).statusCode).toBe(303);
+
+        const dup = await mfaLinkLeg();
+        const thief = await localUser();
+        await moduleRef
+          .get(FederatedIdentityService)
+          .link({ userId: thief.sub, provider: 'google', providerId: dup.leg.sub });
+        expect((await finishMfa(dup.ticket)).statusCode).toBe(400);
+
+        const broken = await mfaLinkLeg();
+        jest
+          .spyOn(moduleRef.get(FederatedIdentityService), 'link')
+          .mockRejectedValueOnce(new Error('mongo down'));
+        expect((await finishMfa(broken.ticket)).statusCode).toBe(500);
+
+        await sleep(150);
+        expect(noticesOf().slice(before)).toHaveLength(0);
+      });
+
+      it.each([
+        ['no MFA', false],
+        ['MFA', true],
+      ])(
+        '%s: the mailer rejecting => still linked, auth_mail +1, fixed log without the email',
+        async (_n, mfa) => {
+          const logged: string[] = [];
+          jest.spyOn(Logger.prototype, 'error').mockImplementation((...args: unknown[]) => {
+            logged.push(JSON.stringify(args));
+          });
+          const failuresBefore = await authMailFailures();
+          const target = mfa ? await mfaLinkLeg() : { local: await localUser(), ticket: undefined };
+          const leg = mfa
+            ? (target as Awaited<ReturnType<typeof mfaLinkLeg>>).leg
+            : await linkLeg(target.local.email);
+          jest
+            .spyOn(moduleRef.get<{ send: (m: MailMessage) => Promise<void> }>(MAILER), 'send')
+            .mockRejectedValueOnce(new Error(`smtp down for ${target.local.email}`));
+          const res = target.ticket
+            ? await finishMfa(target.ticket)
+            : await submitLink(leg, PASSWORD);
+          expect(res.statusCode).toBe(303);
+          expect(cookieOf(res, SESSION_COOKIE)?.value).toBeTruthy();
+          expect(await fiModel.countDocuments({ providerId: leg.sub })).toBe(1);
+          for (const end = Date.now() + 2000; Date.now() < end; await sleep(10)) {
+            if ((await authMailFailures()) > failuresBefore) break;
+          }
+          expect(await authMailFailures()).toBe(failuresBefore + 1);
+          expect(logged).toContainEqual(
+            expect.stringContaining('Account linked notice delivery failed'),
+          );
+          for (const l of logged) {
+            expect(l).not.toContain(target.local.email);
+            expect(l).not.toContain(leg.sub);
+          }
+        },
+      );
     });
   });
 

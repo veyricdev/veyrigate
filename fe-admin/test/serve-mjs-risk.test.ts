@@ -20,6 +20,7 @@ const FE_ADMIN = fileURLToPath(new URL("..", import.meta.url));
 const ROOT = `${FE_ADMIN}node_modules/.cache/serve-mjs-risk-${process.pid}-${randomBytes(4).toString("hex")}`;
 const ASSET = "app-Ab12Cd34.js";
 const BIG_ASSET = "big-Ef56Gh78.js"; // several socket chunks, like the real index bundle (~400 KB)
+const NONCE_CSP = "default-src 'self'; script-src 'nonce-Fx1xture'";
 const MARK = {
   asset: "ASSET_BODY_MARK",
   server: "SERVER_BUNDLE_MARK",
@@ -44,6 +45,8 @@ export default {
     const { pathname } = new URL(request.url);
     if (process.env.FIXTURE_BROKEN) { console.error("env invalid: SESSION_SECRET"); return new Response("Internal Server Error", { status: 500 }); }
     if (pathname === "/healthz") return new Response("ok");
+    // Start (DEBT-724): a broken percent-encoding is a bare 400, no header at all.
+    try { decodeURIComponent(pathname); } catch { return new Response("app-400", { status: 400 }); }
     // DEBT-679 (run 93): app/BFF response streams that the client may abandon mid-body.
     if (pathname === "/slow-stream" || pathname === "/error-stream") {
       const chunk = new TextEncoder().encode("y".repeat(64 * 1024));
@@ -72,7 +75,8 @@ export default {
       const upstream = await fetch(process.env.FIXTURE_UPSTREAM);
       return new Response(upstream.body, { status: upstream.status, headers: { "content-type": "text/plain" } });
     }
-    return new Response("app-404", { status: 404, headers: { "x-from": "app" } });
+    // Like the A7 layer: a CSP with a per-request nonce (never overwritten by serve.mjs).
+    return new Response("app-404", { status: 404, headers: { "x-from": "app", "content-security-policy": ${JSON.stringify(NONCE_CSP)} } });
   },
 };
 `,
@@ -210,13 +214,14 @@ describe("serve.mjs assets middleware", () => {
 
   // Run 103 (D103.3): srvx 1.0 static answers 400 (broken percent-encoding) and 416 (Range past the end)
   // itself. Those go on to the app (A7 headers) and never carry `immutable`.
+  // Run 104: the fixture app now answers a broken encoding like Start (bare 400, see DEBT-724 below).
   it.each([
-    ["broken percent-encoding", "/assets/%E0%A4%A", ""],
-    ["Range past the end of the file", `/assets/${ASSET}`, "Range: bytes=999999999-\r\n"],
-  ])("%s => the app's 404, never immutable", async (_name, path, extra) => {
+    ["broken percent-encoding", "/assets/%E0%A4%A", "", 400, "app-400"],
+    ["Range past the end of the file", `/assets/${ASSET}`, "Range: bytes=999999999-\r\n", 404, "app-404"],
+  ])("%s => the app's answer, never immutable", async (_name, path, extra, status, body) => {
     const res = await raw(port, "GET", path, extra);
-    expect(res.status).toBe(404);
-    expect(res.headers["x-from"]).toBe("app");
+    expect(res.status).toBe(status);
+    expect(res.body).toContain(body);
     expect(res.headers["cache-control"] ?? "").not.toContain("immutable");
     expect(res.body).not.toContain(MARK.asset);
   });
@@ -319,6 +324,40 @@ describe("serve.mjs app response streams", () => {
     expect(server.log.text).not.toContain("ERR_INVALID_STATE");
     expect((await raw(port, "GET", "/healthz")).status).toBe(200);
   }, 30_000);
+});
+
+// Run 104 (DEBT-724, D104.14/15): Start's bare 400 (no header) gets a minimal A7 set from serve.mjs; a
+// response that already has a CSP (the A7 layer, with its nonce) is left untouched.
+describe("serve.mjs fallback headers", () => {
+  it.each(["/khac/%E0%A4%A", "/assets/%E0%A4%A"])("bare app 400 on %s => CSP 'none', nosniff, no-store, no-referrer", async (path) => {
+    const res = await raw(port, "GET", path);
+    expect(res.status).toBe(400);
+    expect(res.body).toContain("app-400");
+    expect(res.headers["content-security-policy"]).toBe(
+      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    );
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(res.headers["referrer-policy"]).toBe("no-referrer");
+    expect(server.child.exitCode, server.log.text).toBeNull();
+    expect((await raw(port, "GET", "/healthz")).status).toBe(200);
+  });
+
+  it("an app response that has a CSP is not touched (nonce kept, nothing added)", async () => {
+    const res = await raw(port, "GET", "/nope");
+    expect(res.status).toBe(404);
+    expect(res.headers["content-security-policy"]).toBe(NONCE_CSP);
+    expect(res.headers["x-content-type-options"]).toBeUndefined();
+    expect(res.headers["cache-control"]).toBeUndefined();
+    expect(res.headers["referrer-policy"]).toBeUndefined();
+  });
+
+  it("a static asset keeps its own cache headers (immutable), no fallback CSP", async () => {
+    const res = await raw(port, "GET", `/assets/${ASSET}`);
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+    expect(res.headers["content-security-policy"]).toBeUndefined();
+  });
 });
 
 describe("serve.mjs boot", () => {

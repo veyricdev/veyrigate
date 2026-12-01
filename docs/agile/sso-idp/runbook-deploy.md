@@ -230,8 +230,16 @@ ngoài máy build (cache `max` chứa layer trung gian của stage `build`); n�
 | `ADMIN_API_RESOURCE` | Resource indicator của admin API |
 | `OIDC_CLIENT_ID` | Client confidential của fe-admin |
 | `OIDC_CLIENT_SECRET`, `SESSION_SECRET` | ≥ 32 ký tự, ngẫu nhiên, lấy từ secret store; không đặt trong image/compose commit |
-| `SESSION_REDIS_URL` | **Bắt buộc ở production (boot fail)**: `rediss://<user>[:<mật khẩu>]@host:port[/db]`, user ACL khác rỗng và khác `default` (D97.22, DEBT-280). Xem "Redis phiên" bên dưới |
+| `SESSION_REDIS_URL` | Chế độ standalone. Đặt **đúng một** trong `SESSION_REDIS_URL` / `SESSION_REDIS_SENTINELS` (cả hai hoặc không cái nào ⇒ boot fail). Production: `rediss://<user>[:<mật khẩu>]@host:port[/db]`, user ACL khác rỗng và khác `default` (D97.22, DEBT-280). Xem "Redis phiên" bên dưới |
+| `SESSION_REDIS_SENTINELS` | Chế độ Sentinel (D104.8, DEBT-701): `host:port[,host:port…]`, IPv6 `[addr]:port`, không scheme/userinfo |
+| `SESSION_REDIS_SENTINEL_MASTER` | Bắt buộc với `SESSION_REDIS_SENTINELS`: tên master (`[A-Za-z0-9._-]+`) |
+| `SESSION_REDIS_SENTINEL_PASSWORD` | Tuỳ chọn: mật khẩu của chính sentinel (`requirepass` sentinel) |
+| `SESSION_REDIS_USERNAME`, `SESSION_REDIS_PASSWORD` | User ACL trên master/replica. **Production: bắt buộc**, user khác `default` |
+| `SESSION_REDIS_DB` | Tuỳ chọn, số nguyên ≥ 0, mặc định 0 |
+| `SESSION_REDIS_TLS` | `true`/`false`. **Production Sentinel: bắt buộc đặt tường minh** (thiếu ⇒ boot fail). `true` ⇒ TLS tới master/replica **và** sentinel; `false` ⇒ boot kèm WARN `session Redis Sentinel without TLS: internal network only` |
 | `HOST`, `PORT` | Mặc định image `0.0.0.0`, `3000` |
+
+Các biến `SESSION_REDIS_SENTINEL_*`, `_USERNAME`, `_PASSWORD`, `_DB`, `_TLS` đặt khi không có `SESSION_REDIS_SENTINELS` ⇒ boot fail (chế độ standalone để chúng trong URL).
 
 - **Env lỗi ⇒ container thoát mã 1** (tự kiểm `/healthz` lúc boot). Log chỉ có **tên biến** + lý do
   cố định, không bao giờ giá trị.
@@ -244,10 +252,22 @@ ngoài máy build (cache `max` chứa layer trung gian của stage `build`); n�
 
 **Redis phiên (D97.22–D97.23, DEBT-280)**:
 - **Mặc định khuyến nghị: Redis riêng cho fe-admin** (instance standalone nhỏ, TLS, user ACL riêng). Mất
-  phiên fe-admin chỉ buộc admin đăng nhập lại. fe-admin chỉ nhận một URL standalone, **không** hỗ trợ
-  Sentinel (§10): trỏ thẳng master Redis IdP thì failover làm fe-admin 503 tới khi sửa env (DEBT-701).
+  phiên fe-admin chỉ buộc admin đăng nhập lại.
+- Dùng chung Sentinel IdP (§10) thì đặt `SESSION_REDIS_SENTINELS` + `SESSION_REDIS_SENTINEL_MASTER`
+  (cùng danh sách/tên master với IdP), **không** trỏ `SESSION_REDIS_URL` thẳng vào master (failover ⇒ 503
+  tới khi sửa env). Trong lúc failover lệnh reject sau ≤ 1 s ⇒ trang 503 theo request, `/healthz` vẫn 200;
+  không có fallback bộ nhớ (D104.10). Failover thật với client fe-admin **chưa chạy** (D104.12 không
+  duyệt): kiểm một lần trên môi trường thật trước khi dựa vào nó.
+  - User ACL `fea` (dưới) là **bắt buộc**. `ACL SETUSER` **không replicate**: chạy trên **từng node**
+    (master + mọi replica, để sau failover replica lên master vẫn có user) hoặc dùng `aclfile` chung; chạy
+    bộ `ACL DRYRUN` dưới đây **trên từng node**.
+  - `SESSION_REDIS_TLS=true`: chứng chỉ của master/replica **và** sentinel phải có SAN khớp đúng
+    hostname/IP mà sentinel công bố (`announce-hostnames`/`replica-announce-ip`), vì ioredis kết nối theo
+    địa chỉ sentinel trả về. Không bao giờ tắt kiểm chứng chỉ; CA riêng ⇒ `NODE_EXTRA_CA_CERTS`.
+  - `SESSION_REDIS_TLS=false` (như Sentinel IdP hiện nay, §10) chỉ trong mạng `internal`; mật khẩu ACL đi
+    plaintext như IdP.
 - Chỉ dùng chung instance Redis IdP khi có user ACL hạn chế ở dưới (user `default` ⇒ boot fail).
-- ioredis tự bật TLS với `rediss://`. CA riêng ⇒ `NODE_EXTRA_CA_CERTS=/đường/dẫn/ca.pem` (mount read-only).
+- Standalone: ioredis tự bật TLS với `rediss://`. CA riêng ⇒ `NODE_EXTRA_CA_CERTS=/đường/dẫn/ca.pem` (mount read-only).
 - User ACL (thay `…` bằng mật khẩu từ secret store; `+info` cho ready check của ioredis, `+select` khi URL có `/db`):
 
 ```

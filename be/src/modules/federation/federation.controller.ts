@@ -28,6 +28,7 @@ import { HtmlExceptionFilter } from '../ui/html-exception.filter';
 import { FederationError, type FederationErrorCode } from './federation.errors';
 import { FED_LINK_TTL_MS, FED_STATE_TTL_MS } from './federation-state.store';
 import { FederationService, reauthReturnTo, type LinkOutcome } from './federation.service';
+import { PROVIDER_LABELS } from './providers';
 
 /** Browser-binding cookie of the provider leg (anti login-CSRF, F5). `Path=/`, `__Host-` when Secure (DEBT-505). */
 export const FED_BINDING_COOKIE = 'idp_fed';
@@ -45,8 +46,6 @@ class ReauthDto {
   @IsOptional() @IsString() _csrf?: string;
   @IsOptional() @IsString() @Length(0, 2048) returnTo?: string;
 }
-
-const PROVIDER_LABELS = { google: 'Google', github: 'GitHub' } as const;
 
 /** First-party error page per fixed code (generic wording, no provider detail, F6/F9). */
 const ERROR_PAGES: Record<FederationErrorCode, { status: number; message: string }> = {

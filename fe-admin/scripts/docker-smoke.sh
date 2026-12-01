@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test of a built fe-admin image (run 52, A9): `bash fe-admin/scripts/docker-smoke.sh <image-tag>`.
 # Used locally and by the CI job `fe-admin-image`. Creates only the containers vg-fea-smoke-ok,
-# vg-fea-smoke-noenv, vg-fea-smoke-http, vg-fea-smoke-redis and vg-fea-smoke-listen (removed on exit), publishes
+# vg-fea-smoke-noenv, vg-fea-smoke-http, vg-fea-smoke-redis, vg-fea-smoke-sentinel and vg-fea-smoke-listen (removed on exit), publishes
 # 127.0.0.1:3300, never touches the image itself or any other container. Fake https URLs (.invalid) and
 # a Redis URL pointing into the container itself: nothing outside is reached. Secrets are generated per run, passed with `-e NAME`
 # (value from this shell's env, never on a command line) and never printed.
@@ -11,7 +11,7 @@ docker() { MSYS_NO_PATHCONV=1 command docker "$@"; }
 
 IMAGE="${1:?usage: docker-smoke.sh <image-tag>}"
 BASE="http://127.0.0.1:3300"
-NAMES=(vg-fea-smoke-ok vg-fea-smoke-noenv vg-fea-smoke-http vg-fea-smoke-redis vg-fea-smoke-listen)
+NAMES=(vg-fea-smoke-ok vg-fea-smoke-noenv vg-fea-smoke-http vg-fea-smoke-redis vg-fea-smoke-sentinel vg-fea-smoke-listen)
 TMP="$(mktemp -d)"
 cleanup() {
   docker rm -f "${NAMES[@]}" >/dev/null 2>&1 || true
@@ -143,6 +143,13 @@ for path in '/%5C' '/%5C%5Cevil.example'; do
 done
 pass 9c "/%5C and /%5C%5Cevil.example with Host evil.example => 404, no Location"
 
+# 9d. broken percent-encoding: Start's bare 400 gets the serve.mjs fallback headers (DEBT-724, D104.14)
+code="$(curl -sS --path-as-is -o /dev/null -D "$TMP/h" -w '%{http_code}' "$BASE/khac/%E0%A4%A")"
+[ "$code" = "400" ] || fail 9d "/khac/%E0%A4%A answered $code"
+[[ "$(header "$TMP/h" content-security-policy)" == "default-src 'none'"* ]] || fail 9d "400 without the fallback CSP"
+[ "$(header "$TMP/h" x-content-type-options)" = "nosniff" ] || fail 9d "400 without nosniff"
+pass 9d "/khac/%E0%A4%A => 400, CSP default-src 'none', nosniff"
+
 # 10. graceful stop on SIGTERM (not killed)
 docker stop -t 10 vg-fea-smoke-ok >/dev/null
 exit_code="$(docker inspect -f '{{.State.ExitCode}}' vg-fea-smoke-ok)"
@@ -183,6 +190,20 @@ grep -q SESSION_REDIS_URL "$TMP/log" || fail 12b "log does not name SESSION_REDI
 if grep -qF 'redis://' "$TMP/log"; then fail 12b "log echoes the Redis URL"; fi
 pass 12b "redis:// SESSION_REDIS_URL => exit 1, named, URL not echoed"
 
+# 12c. production Sentinel mode without an ACL user (D104.9, DEBT-701): exit 1, the log names the
+# variable and never echoes a value (sentinel host or password)
+SENTINEL_PW="$(secret 24)"
+SESSION_REDIS_URL='' SESSION_REDIS_SENTINELS=sentinel-canary.example.invalid:26379 SESSION_REDIS_SENTINEL_MASTER=mymaster \
+  SESSION_REDIS_PASSWORD="$SENTINEL_PW" SESSION_REDIS_TLS=true docker run -d --name vg-fea-smoke-sentinel "${HARDEN[@]}" \
+  "${ENV_ARGS[@]}" -e APP_URL -e SESSION_SECRET -e SESSION_REDIS_SENTINELS -e SESSION_REDIS_SENTINEL_MASTER \
+  -e SESSION_REDIS_PASSWORD -e SESSION_REDIS_TLS "$IMAGE" >/dev/null
+exit_code="$(timeout 20 docker wait vg-fea-smoke-sentinel || echo timeout)"
+[ "$exit_code" = "1" ] || fail 12c "Sentinel without SESSION_REDIS_USERNAME: exit '$exit_code', expected 1"
+docker logs vg-fea-smoke-sentinel >"$TMP/log" 2>&1
+grep -q SESSION_REDIS_USERNAME "$TMP/log" || fail 12c "log does not name SESSION_REDIS_USERNAME"
+if grep -qF -e sentinel-canary -e "$SENTINEL_PW" "$TMP/log"; then fail 12c "log echoes a value"; fi
+pass 12c "Sentinel without SESSION_REDIS_USERNAME => exit 1, named, no value echoed"
+
 # 13. image hygiene: no env/key files, no sources/tests/dev deps, no secret in history/env
 # (as root, so no directory is skipped for lack of permission; the scan only reads)
 found="$(docker run --rm --user 0:0 --entrypoint sh "$IMAGE" -c 'find / -xdev \( -name ".env*" -o -name "*.pem" \) 2>/dev/null; true')"
@@ -204,4 +225,4 @@ docker logs vg-fea-smoke-listen >"$TMP/log" 2>&1
 grep -q "fe-admin: listen failed: EADDRNOTAVAIL" "$TMP/log" || fail 14 "log does not name the listen error"
 pass 14 "listen error => exit $exit_code, EADDRNOTAVAIL logged"
 
-echo "docker-smoke: 18/18 passed for $IMAGE"
+echo "docker-smoke: 20/20 passed for $IMAGE"

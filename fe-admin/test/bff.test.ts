@@ -415,7 +415,7 @@ describe("viewer + refresh", () => {
   });
 
   it("Redis down => ServiceUnavailableError (503, no redirect, cookie kept)", async () => {
-    const down = createSessionRedis("redis://127.0.0.1:1/0");
+    const down = createSessionRedis({ SESSION_REDIS_URL: "redis://127.0.0.1:1/0" });
     down.on("error", () => undefined);
     try {
       const broken = await createFakeIdp(down);
@@ -564,7 +564,7 @@ describe("POST /auth/logout", () => {
   });
 
   it("Redis down => cookie still cleared, 303 to end_session without hint", async () => {
-    const down = createSessionRedis("redis://127.0.0.1:1/0");
+    const down = createSessionRedis({ SESSION_REDIS_URL: "redis://127.0.0.1:1/0" });
     down.on("error", () => undefined);
     try {
       const broken = await createFakeIdp(down);

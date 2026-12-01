@@ -39,7 +39,7 @@ export function getAuth(): Auth {
       return jwks;
     },
     store: createSessionStore({
-      redis: createSessionRedis(env.SESSION_REDIS_URL),
+      redis: createSessionRedis(env),
       secret: env.SESSION_SECRET,
     }),
     cookies: cookieNames(env.APP_URL),

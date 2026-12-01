@@ -14,6 +14,9 @@ export const FEDERATION_PROVIDERS = 'FEDERATION_PROVIDERS';
 
 export type ProviderName = 'google' | 'github';
 
+/** Display name of each provider (pages, notice mails). */
+export const PROVIDER_LABELS = { google: 'Google', github: 'GitHub' } as const;
+
 /** Timeout of every outbound provider call (token, API, JWKS), ms. */
 export const PROVIDER_TIMEOUT_MS = 5000;
 

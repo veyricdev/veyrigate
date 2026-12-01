@@ -721,9 +721,9 @@ sau phản hồi. Lỗi ở đó không thành 5xx: người dùng thấy "đã 
 | `register` | tạo user / membership / token xác minh của email mới | không có tài khoản (hoặc có nhưng thiếu token/thư) |
 | `forgot` | ghi token đặt lại mật khẩu | không nhận thư đặt lại |
 | `resend_verify` | phục hồi đăng ký chưa xác minh qua `/register` lặp lại: ghi token **đặt lại** + thư "Finish creating your account" (DEBT-665, D91.4) | không nhận thư hoàn tất đăng ký |
-| `auth_mail` | SMTP từ chối/không tới được khi gửi thư xác minh hoặc đặt lại (token đã ghi) | thư không tới |
+| `auth_mail` | SMTP từ chối/không tới được (hoặc hàng đợi đầy) khi gửi thư xác minh/đặt lại (token đã ghi) hoặc thư thông báo gắn danh tính (run 104, DEBT-719; liên kết vẫn thành công) | thư không tới |
 
-**Tra cứu**: lọc log app theo khoảng thời gian alert, chuỗi `background write failed` / `Authentication email delivery failed`.
+**Tra cứu**: lọc log app theo khoảng thời gian alert, chuỗi `background write failed` / `Authentication email delivery failed` / `Account linked notice delivery failed`.
 Log **không** có email (cố ý, không lộ PII, không dò được tồn tại) ⇒ không tra được người dùng cụ thể; chỉ biết số lượng và thời điểm.
 
 **Thao tác**:
@@ -737,6 +737,8 @@ Log **không** có email (cố ý, không lộ PII, không dò được tồn t�
    - `auth_mail` ⇒ token đã ghi nhưng thư không tới. Hướng dẫn dùng **`/forgot`** (luôn phát token mới; đặt lại mật khẩu
      thành công cũng xác minh email, D91.5). Đăng ký lại cũng được: tài khoản chưa xác minh nhận thư "Finish creating your
      account" ngay, trừ khi còn token đặt lại sống (30 phút) — không gửi lại thư **xác minh**.
+   - `auth_mail` của thư báo gắn danh tính (`Account linked notice delivery failed`) ⇒ **không** có cách xin gửi lại; người
+     dùng xem phiên ở `/account/sessions` (danh tính đã gắn vẫn còn, audit `ACCOUNT_LINKED`).
    Từ run 91 (D91.14) trang `/verify-email` đòi cả mật khẩu tài khoản; ai không biết mật khẩu (kể cả tài khoản do người khác
    tạo bằng email của mình) dùng `/forgot`.
 

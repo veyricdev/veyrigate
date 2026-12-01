@@ -41,7 +41,7 @@ describe("check:bundle", { timeout: 20_000 }, () => {
     client({ "assets/index.js": "console.log('hello')", "assets/index.css": "body{}" });
     const r = run();
     expect(r.code).toBe(0);
-    expect(r.out).toMatch(/scanned 2 client files for 8 server env names \+ 0 canaries, evaluated 1 chunks \(0 Function\/eval call\(s\)\): 0 hit/);
+    expect(r.out).toMatch(/scanned 2 client files for 15 server env names \+ 0 canaries, evaluated 1 chunks \(0 Function\/eval call\(s\)\): 0 hit/);
   });
 
   it.each([
@@ -53,6 +53,13 @@ describe("check:bundle", { timeout: 20_000 }, () => {
     "ADMIN_API_RESOURCE",
     "APP_URL",
     "SESSION_REDIS_URL",
+    "SESSION_REDIS_SENTINELS",
+    "SESSION_REDIS_SENTINEL_MASTER",
+    "SESSION_REDIS_SENTINEL_PASSWORD",
+    "SESSION_REDIS_USERNAME",
+    "SESSION_REDIS_PASSWORD",
+    "SESSION_REDIS_DB",
+    "SESSION_REDIS_TLS",
   ])("fails when a nested client asset contains %s", (name) => {
     client({ "assets/index.js": "export {}", "assets/deep/chunk.js": `const k="${name}"` });
     const r = run();

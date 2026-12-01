@@ -38,7 +38,26 @@ async function assets(request, next) {
   return found;
 }
 
-const server = serve({ fetch: app.fetch, gracefulShutdown: true, middleware: [assets] });
+// DEBT-724 (D104.14): Start answers a broken percent-encoding (`/x/%E0%A4%A`) with a bare 400 before
+// our security-headers layer. An app response without a CSP gets a minimal locked-down set; one that has
+// it (every response of the A7 layer, with its nonce) is never touched. Headers are set on the app's own
+// Response, never a new Response(res.body) (run 92).
+const FALLBACK_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+async function withFallbackHeaders(request) {
+  const res = await app.fetch(request);
+  if (res.headers.has("content-security-policy")) return res;
+  try {
+    res.headers.set("content-security-policy", FALLBACK_CSP);
+    res.headers.set("x-content-type-options", "nosniff");
+    if (!res.headers.has("cache-control")) res.headers.set("cache-control", "no-store");
+    res.headers.set("referrer-policy", "no-referrer");
+  } catch {
+    // Immutable headers (Response.redirect, a fetch() response passed through): sent as they are.
+  }
+  return res;
+}
+
+const server = serve({ fetch: withFallbackHeaders, gracefulShutdown: true, middleware: [assets] });
 // srvx swallows a listen error (EADDRINUSE, EACCES on a port < 1024 as uid 1000) and the process would
 // then end with code 0 and no log: fail loudly instead, so the orchestrator restarts it (DEBT-384).
 await server.ready().catch((error) => {

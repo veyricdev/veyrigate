@@ -167,3 +167,25 @@ export function mfaLockedMessage(to: string, atIsoUtc: string, accountUrl: strin
     accountUrl,
   );
 }
+
+/**
+ * Run 104 (D104.4, DEBT-719): a federated identity was attached to the account. Only the provider
+ * label (closed set), the time and `/account/sessions`: never an email, the provider id or a token.
+ */
+export function accountLinkedMessage(
+  to: string,
+  providerLabel: string,
+  atIsoUtc: string,
+  accountUrl: string,
+): MailMessage {
+  const intro = `Sign-in with ${providerLabel} was added to your account at ${atIsoUtc} (UTC).`;
+  const outro =
+    'If this was not you, someone knows your password: reset your password, sign out the other sessions here, and contact your administrator to remove this sign-in method:';
+  const safeLink = escapeHtml(accountUrl);
+  return {
+    to,
+    subject: 'A new sign-in method was added to your account',
+    text: `${intro}\n\n${outro}\n${accountUrl}\n`,
+    html: `<p>${escapeHtml(intro)}</p><p>${outro} <a href="${safeLink}">${safeLink}</a></p>`,
+  };
+}

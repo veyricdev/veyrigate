@@ -208,7 +208,7 @@ describe("session store (Redis)", () => {
   });
 
   it("Redis unreachable => SessionUnavailableError (fail fast, no queue)", async () => {
-    const down = createSessionRedis("redis://127.0.0.1:1/0");
+    const down = createSessionRedis({ SESSION_REDIS_URL: "redis://127.0.0.1:1/0" });
     down.on("error", () => undefined);
     try {
       const s = createSessionStore({ redis: down, secret: secret() });
