@@ -56,8 +56,9 @@ overrides:
   # (@typescript-eslint/typescript-estree minimatch ^10.2.2, jest glob ^13.0.6) onto the same release.
   # minimatch 3.x and glob <9 are outside the advisory ranges and untouched. Drop each once
   # `pnpm why -r` shows the parent on minimatch >=11.0.1 / glob >=14.0.2 (DEBT-552).
+  # Run 103 (D103.4): 14.0.6 for GHSA-qxr8-q827-836c (moderate).
   'minimatch@>=7.0.0 <11.0.1': 11.0.5
-  'glob@>=9.0.0 <14.0.2': 14.0.4
+  'glob@>=9.0.0 <14.0.6': 14.0.6
   # Run 96 (D96.7): @nestjs/platform-fastify 12.3.2 moves fastify to light-my-request 6.8.0, which
   # pulls ESM-only cookie@2; Jest on Node 22 cannot require() it, so every `app.inject()` unit test
   # breaks. 6.6.0 (2025-02-17) uses CJS cookie@1. Scoped to fastify>; only the test inject path uses

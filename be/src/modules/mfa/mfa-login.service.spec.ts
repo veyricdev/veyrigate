@@ -19,7 +19,7 @@ import type { MfaService } from './mfa.service';
 const ENROLLED = new Date(1_800_000_000_000);
 const PASSWORD_HASH = '$argon2id$stub';
 
-function harness(opts: { recheck: 'throws' | Date | null }) {
+function harness(opts: { recheck: 'throws' | Date | null; link?: Record<string, string> }) {
   const ticket: Record<string, string> = {
     userId: '65f0000000000000000000aa',
     returnTo: '/account/sessions',
@@ -29,6 +29,7 @@ function harness(opts: { recheck: 'throws' | Date | null }) {
     trustDevice: '0',
     fails: '0',
   };
+  if (opts.link) ticket.link = JSON.stringify(opts.link);
   const client = {
     defineCommand: () => undefined,
     hgetall: jest.fn(async () => ticket),
@@ -48,6 +49,7 @@ function harness(opts: { recheck: 'throws' | Date | null }) {
   };
   const records: { action: AuditAction; result: string }[] = [];
   const throttle = { onSuccess: jest.fn(async () => undefined) };
+  const identities = { link: jest.fn(async () => ({})) };
   const svc = new MfaLoginService(
     { client } as unknown as RedisService,
     {
@@ -66,9 +68,9 @@ function harness(opts: { recheck: 'throws' | Date | null }) {
       getOrThrow: () => ({ cookieSecure: false, issuer: 'http://localhost:4000' }),
     } as unknown as ConfigService,
     { send: async () => undefined } as never,
-    { link: async () => ({}) } as never,
+    identities as never,
   );
-  return { svc, sessions, records, throttle };
+  return { svc, sessions, records, throttle, identities };
 }
 
 describe('MfaLoginService.complete after establish (DEBT-641)', () => {
@@ -104,4 +106,36 @@ describe('MfaLoginService.complete after establish (DEBT-641)', () => {
       expect(h.throttle.onSuccess).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('MfaLoginService.complete link intent (DEBT-723)', () => {
+  const T = 'A'.repeat(43);
+  const intent = (userId: string) => ({
+    userId,
+    provider: 'google',
+    providerId: 'google-sub-1',
+    email: 'user@example.test',
+  });
+
+  it('control: intent for the ticket user => signed in, identity linked, ACCOUNT_LINKED', async () => {
+    const h = harness({ recheck: ENROLLED, link: intent('65f0000000000000000000aa') });
+    const r = await h.svc.complete(T, '123456', {});
+    expect(r).toMatchObject({ kind: 'signed_in' });
+    expect(r).not.toHaveProperty('linkRefused');
+    expect(h.identities.link).toHaveBeenCalledTimes(1);
+    expect(h.records.map((x) => x.action)).toContain(AuditAction.ACCOUNT_LINKED);
+  });
+
+  it('intent for another user (second layer, D102.3) => signed in, linkRefused, nothing linked', async () => {
+    const h = harness({ recheck: ENROLLED, link: intent('65f0000000000000000000bb') });
+    expect(await h.svc.complete(T, '123456', {})).toMatchObject({
+      kind: 'signed_in',
+      linkRefused: true,
+    });
+    expect(h.identities.link).not.toHaveBeenCalled();
+    expect(h.sessions.revoke).not.toHaveBeenCalled();
+    const actions = h.records.map((x) => x.action);
+    expect(actions).toContain(AuditAction.AUTH_LOGIN_SUCCESS);
+    expect(actions).not.toContain(AuditAction.ACCOUNT_LINKED);
+  });
 });

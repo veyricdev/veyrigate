@@ -175,7 +175,7 @@ describe("serve.mjs assets middleware", () => {
     const res = await raw(port, "GET", `/assets/${ASSET}`);
     expect(res.status).toBe(200);
     expect(res.body).toContain(MARK.asset);
-    expect(res.headers["content-type"]).toBe("text/javascript");
+    expect(res.headers["content-type"]).toBe("text/javascript; charset=utf-8");
     expect(res.headers["x-content-type-options"]).toBe("nosniff");
     expect(res.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
   });
@@ -206,6 +206,19 @@ describe("serve.mjs assets middleware", () => {
     expect(gz.status).toBe(200);
     expect(gz.headers["x-content-type-options"]).toBe("nosniff");
     expect(gz.headers["cache-control"]).toContain("immutable");
+  });
+
+  // Run 103 (D103.3): srvx 1.0 static answers 400 (broken percent-encoding) and 416 (Range past the end)
+  // itself. Those go on to the app (A7 headers) and never carry `immutable`.
+  it.each([
+    ["broken percent-encoding", "/assets/%E0%A4%A", ""],
+    ["Range past the end of the file", `/assets/${ASSET}`, "Range: bytes=999999999-\r\n"],
+  ])("%s => the app's 404, never immutable", async (_name, path, extra) => {
+    const res = await raw(port, "GET", path, extra);
+    expect(res.status).toBe(404);
+    expect(res.headers["x-from"]).toBe("app");
+    expect(res.headers["cache-control"] ?? "").not.toContain("immutable");
+    expect(res.body).not.toContain(MARK.asset);
   });
 
   it.each(["POST", "PUT", "PATCH", "DELETE", "OPTIONS"])("%s on an existing asset goes to the app, never the file", async (method) => {
@@ -249,7 +262,7 @@ describe("serve.mjs assets middleware", () => {
     expect(res.status).not.toBe(-1);
     expect(res.body).not.toContain(MARK.server);
     expect(res.body).not.toContain(MARK.pkg);
-    expect(res.body).not.toContain("serveStatic");
+    expect(res.body).not.toContain("staticMiddleware");
     if (res.status === 200) expect(res.headers["x-content-type-options"]).toBe("nosniff");
   });
 });

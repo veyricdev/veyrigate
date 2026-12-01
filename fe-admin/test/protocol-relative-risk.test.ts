@@ -152,7 +152,7 @@ describe("DEBT-442: router-core resolved as in the production bundle", () => {
     const load = createRequire(import.meta.url);
     const startServer = load(routerCorePaths().startServer) as { version: string };
     const srvx = load(`${process.cwd()}/node_modules/srvx/package.json`) as { version: string };
-    expect([startServer.version, srvx.version]).toEqual(["1.169.45", "0.11.22"]);
+    expect([startServer.version, srvx.version]).toEqual(["1.169.45", "1.0.8"]);
   });
 
   it("tripwire: the real getNormalizedURL still answers `//x` with a protocol-relative redirect", () => {

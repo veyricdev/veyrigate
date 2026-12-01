@@ -6,7 +6,7 @@
 // - Trust proxy stays off: absolute URLs are built from APP_URL, never from Host/X-Forwarded-*.
 import { fileURLToPath } from "node:url";
 import { serve } from "srvx";
-import { serveStatic } from "srvx/static";
+import { staticMiddleware } from "srvx/static";
 
 const app = (await import("./dist/server/server.js")).default;
 
@@ -20,13 +20,15 @@ if (check.status !== 200) {
 
 // Only the hashed client assets, only from dist/client (never dist/ or dist/server). A miss goes on
 // to the app, whose 404 carries the A7 headers.
-const statics = serveStatic({ dir: fileURLToPath(new URL("./dist/client", import.meta.url)) });
+const statics = staticMiddleware({ dir: fileURLToPath(new URL("./dist/client", import.meta.url)) });
 
 async function assets(request, next) {
   if (request.method !== "GET" && request.method !== "HEAD") return next();
   if (!new URL(request.url).pathname.startsWith("/assets/")) return next();
   const found = await statics(request, () => undefined);
-  if (!found) return next();
+  // srvx 1.0 answers 400 (broken percent-encoding) and 416 (Range past the end) itself: those must not
+  // carry `immutable` and must get the A7 headers, so they go on to the app's 404 like a miss (D103.3).
+  if (!found || found.status >= 400) return next();
   // Set the headers on srvx's own response, which pipes the file stream to the socket. Never re-wrap
   // `found.body` in a new Response (run 92): that turns the file into a web byte stream, and a client
   // closing the socket right after the last byte (curl) cancels it while a read is pending; undici then
