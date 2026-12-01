@@ -62,6 +62,9 @@ const atRevokedKey = (jti: string): string => `at_revoked:${jti}`;
 // used to pick which RPs to notify on logout. Lives on the same node as `sess:{ref}` (same ref →
 // same Cluster slot) so DEL in the revoke paths is Cluster-safe (DEBT-013, no worse than today).
 const sessRpKey = (ref: string): string => `sess_rp:${ref}`;
+/** DEBT-622 (D102.11): "re-authenticated with Google" mark of one session (ms epoch, 300 s). */
+const sessReauthKey = (ref: string): string => `sess_reauth:${ref}`;
+export const SESSION_REAUTH_MARK_MS = 300_000;
 
 /**
  * Deletes every session in a user's index (plus its `sess_rp` set) and the index itself,
@@ -319,6 +322,26 @@ export class SessionService {
   /** Whether `jti` was denied by {@link revokeAccessToken}. Redis errors propagate (fail-closed). */
   async isAccessTokenRevoked(jti: string): Promise<boolean> {
     return (await this.redis.client.exists(atRevokedKey(jti))) === 1;
+  }
+
+  /**
+   * DEBT-622 (D102.11): a passwordless account proved a fresh Google sign-in for THIS session. The
+   * mark never changes `authTime`/`amr`/`mfaAt` (so `/authorize` `max_age` and the admin gate never
+   * see it); only the `/account/*` re-authentication reads it. Redis errors propagate.
+   */
+  async markReauthenticated(ref: string): Promise<void> {
+    const ok = await this.redis.client.set(
+      sessReauthKey(ref),
+      String(this.now()),
+      'PX',
+      SESSION_REAUTH_MARK_MS,
+    );
+    if (ok !== 'OK') throw new Error('session reauth mark write failed');
+  }
+
+  /** Whether {@link markReauthenticated} ran for this session < 300 s ago. Redis errors propagate. */
+  async reauthenticatedRecently(ref: string): Promise<boolean> {
+    return (await this.redis.client.exists(sessReauthKey(ref))) === 1;
   }
 
   private async read(ref: string): Promise<SessionData | null> {

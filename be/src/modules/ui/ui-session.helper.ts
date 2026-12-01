@@ -1,9 +1,15 @@
-import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { HttpException, HttpStatus, Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { buildCsp, safeCspOrigin } from '../../common/http/csp';
 import type { HttpReply, HttpRequest } from '../../common/http/http.types';
 import type { SessionConfig } from '../../config/configuration';
 import { AuthenticationService } from '../authentication/authentication.service';
+import {
+  enabledProvider,
+  FEDERATION_PROVIDERS,
+  type FederationProviders,
+} from '../federation/providers';
+import { FederatedIdentityService } from '../identity/federated-identity.service';
 import { AuthorizeRequestContextService } from '../oauth/authorize/authorize-request-context.service';
 import type { AuditAction } from '../security/audit/audit-action.enum';
 import { AuditService } from '../security/audit/audit.service';
@@ -52,8 +58,33 @@ export class UiSessionHelper {
     private readonly auth: AuthenticationService,
     private readonly audit: AuditService,
     private readonly authzContexts: AuthorizeRequestContextService,
+    // Optional like `UiController` (hand-composed test modules); absent => no Google button
+    // (the restrictive side).
+    @Optional() @Inject(FEDERATION_PROVIDERS) private readonly providers?: FederationProviders,
+    @Optional() private readonly identities?: FederatedIdentityService,
   ) {
     this.secure = config.getOrThrow<SessionConfig>('session').cookieSecure;
+  }
+
+  /**
+   * D88.18 window, or (D102.11) a Google re-authentication mark of THIS session (`sess_reauth:{ref}`).
+   * Read only for `/account/*`; `authTime` itself is never changed. Redis errors propagate.
+   */
+  async isFresh(session: Session): Promise<boolean> {
+    if (session.authTime >= Date.now() - ACCOUNT_REAUTH_WINDOW_MS) return true;
+    return this.sessions.reauthenticatedRecently(session.ref);
+  }
+
+  /**
+   * D102.13: the Google `authorizeUrl` origin when the "Confirm with Google" form may be shown for
+   * this (passwordless, not fresh) user: Google enabled AND a Google identity attached. The caller
+   * adds it to the page's `form-action` (the POST 303s to Google). Otherwise null.
+   */
+  async googleReauthOrigin(userId: string): Promise<string | null> {
+    const google = this.providers ? enabledProvider(this.providers, 'google') : null;
+    if (!google || !this.identities) return null;
+    if (!(await this.identities.existsForUser(userId, 'google'))) return null;
+    return safeCspOrigin(google.authorizeUrl);
   }
 
   /** The live session of the cookie, or null (a dead cookie is cleared). Redis errors propagate. */
@@ -87,7 +118,7 @@ export class UiSessionHelper {
 
   /**
    * D88.18 / D89.23 re-authentication (DEBT-638, one copy for every account page): a session
-   * authenticated < 5' ago (unless `alwaysPassword`), or the current password through the shared
+   * authenticated < 5' ago or Google-marked ({@link isFresh}; unless `alwaysPassword`), or the current password through the shared
    * 5/900 s `pwc:` bucket. An account without a password passes only inside the window. A refused
    * password is audited with the request context; a throttled one once per window, then 429.
    * Redis/Mongo errors propagate (fail-closed).
@@ -98,7 +129,7 @@ export class UiSessionHelper {
     password: string | undefined,
     opts: ReauthOptions,
   ): Promise<Reauth> {
-    const fresh = session.authTime >= Date.now() - ACCOUNT_REAUTH_WINDOW_MS;
+    const fresh = await this.isFresh(session);
     if (fresh && !opts.alwaysPassword) return { ok: true };
     if (!(await this.auth.hasPassword(session.userId))) {
       return fresh

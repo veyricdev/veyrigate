@@ -22,11 +22,12 @@ import type { SessionConfig } from '../../config/configuration';
 import { MfaLoginService } from '../mfa/mfa-login.service';
 import { RateLimitService } from '../security/rate-limit/rate-limit.service';
 import { hostCookieName, SessionCookie } from '../sessions/session.cookie';
+import { SessionService } from '../sessions/session.service';
 import { CsrfGuard, CsrfService, formCsrfIdentity } from '../ui/csrf.service';
 import { HtmlExceptionFilter } from '../ui/html-exception.filter';
 import { FederationError, type FederationErrorCode } from './federation.errors';
 import { FED_LINK_TTL_MS, FED_STATE_TTL_MS } from './federation-state.store';
-import { FederationService, type LinkOutcome } from './federation.service';
+import { FederationService, reauthReturnTo, type LinkOutcome } from './federation.service';
 
 /** Browser-binding cookie of the provider leg (anti login-CSRF, F5). `Path=/`, `__Host-` when Secure (DEBT-505). */
 export const FED_BINDING_COOKIE = 'idp_fed';
@@ -37,6 +38,12 @@ export const FED_LINK_COOKIE = 'idp_link';
 class LinkDto {
   @IsOptional() @IsString() _csrf?: string;
   @IsString() @Length(8, 128) password!: string;
+}
+
+/** Run 102 (D102.7): `returnTo` is reduced to a fixed `/account/*` set by the service. */
+class ReauthDto {
+  @IsOptional() @IsString() _csrf?: string;
+  @IsOptional() @IsString() @Length(0, 2048) returnTo?: string;
 }
 
 const PROVIDER_LABELS = { google: 'Google', github: 'GitHub' } as const;
@@ -62,12 +69,26 @@ const ERROR_PAGES: Record<FederationErrorCode, { status: number; message: string
     status: 400,
     message: 'This application requires a fresh sign-in. Please use another sign-in method.',
   },
+  reauth_unavailable: {
+    status: 400,
+    message: 'This confirmation is not available for this account.',
+  },
+  reauth_failed: {
+    status: 400,
+    message: 'The confirmation could not be completed. Please sign out and sign in again.',
+  },
   email_unverified: {
     status: 400,
     message: 'A verified email address is required to create an account.',
   },
   account_locked: { status: 403, message: 'Sign-in is not possible for this account.' },
   retry: { status: 503, message: 'Sign-in could not be completed. Please try again.' },
+};
+
+/** DEBT-721: wording of a re-auth leg where the sign-in text would be wrong. */
+const REAUTH_MESSAGES: Partial<Record<FederationErrorCode, string>> = {
+  provider_denied: 'The confirmation with the provider was cancelled.',
+  reauth_required: 'The provider did not confirm a fresh sign-in. Please try again.',
 };
 
 /** A single string query value, or undefined (arrays/duplicates are ignored). */
@@ -93,6 +114,7 @@ export class FederationController {
     private readonly rateLimit: RateLimitService,
     private readonly csrf: CsrfService,
     config: ConfigService,
+    private readonly sessions: SessionService,
   ) {
     this.secure = config.getOrThrow<SessionConfig>('session').cookieSecure;
     // Hard cut like DEBT-008: when Secure only the `__Host-` names are read, never the old ones.
@@ -145,6 +167,10 @@ export class FederationController {
           requestId: req.id,
         },
       );
+      if (outcome.kind === 'reauthenticated') return reply.redirect(outcome.location, 302);
+      if (outcome.kind === 'reauth_denied') {
+        return this.reauthPage(reply, 'provider_denied', outcome.returnTo);
+      }
       if (outcome.kind === 'denied') {
         return this.page(reply, 'provider_denied', {
           actionUrl: outcome.loginUrl,
@@ -171,6 +197,39 @@ export class FederationController {
       }
       this.sessionCookie.set(reply, outcome.sessionId);
       return reply.redirect(outcome.location, 302);
+    } catch (err) {
+      return this.fail(reply, err);
+    }
+  }
+
+  /**
+   * Run 102 (D102.7, DEBT-622): "Confirm with Google" from `/account/sessions` or `/account/mfa`.
+   * CSRF bound to the session cookie; the identity is the live session (never a form field). No
+   * session => back to `/login`; every refusal => first-party page, no state created.
+   */
+  @Post(':provider/reauth')
+  @UseGuards(CsrfGuard)
+  async reauth(
+    @Param('provider') provider: string,
+    @Body() body: ReauthDto,
+    @Req() req: HttpRequest,
+    @Res() reply: HttpReply,
+  ): Promise<unknown> {
+    reply.header('Cache-Control', 'no-store');
+    const sessionId = this.sessionCookie.read(req);
+    const session = sessionId ? await this.sessions.get(sessionId) : null;
+    await this.limit(req, 'federation', session?.userId);
+    if (!session) {
+      return reply.redirect(
+        `/login?returnTo=${encodeURIComponent(reauthReturnTo(body.returnTo))}`,
+        303,
+      );
+    }
+    try {
+      const binding = req.cookies?.[this.bindingCookie] || generateToken();
+      const location = await this.federation.startReauth(provider, session, binding, body.returnTo);
+      reply.setCookie(this.bindingCookie, binding, this.bindingCookieOptions(FED_STATE_TTL_MS));
+      return reply.redirect(location, 303);
     } catch (err) {
       return this.fail(reply, err);
     }
@@ -291,7 +350,19 @@ export class FederationController {
   private fail(reply: HttpReply, err: unknown): unknown {
     if (!(err instanceof FederationError)) throw err;
     this.logger.warn(`federation failed: ${err.code}`);
-    return this.page(reply, err.code);
+    return err.returnTo
+      ? this.reauthPage(reply, err.code, err.returnTo)
+      : this.page(reply, err.code);
+  }
+
+  /** DEBT-721: a failed "Confirm with Google" leg: its own wording, a link back to that page. */
+  private reauthPage(reply: HttpReply, code: FederationErrorCode, returnTo: string) {
+    return reply.status(ERROR_PAGES[code].status).view('error.eta', {
+      title: 'Confirmation failed',
+      message: REAUTH_MESSAGES[code] ?? ERROR_PAGES[code].message,
+      actionUrl: returnTo,
+      actionLabel: 'Back to your account',
+    });
   }
 
   private page(reply: HttpReply, code: FederationErrorCode, extra: Record<string, string> = {}) {

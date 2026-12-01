@@ -85,11 +85,12 @@ describe('run 84 T1: deliverable email grammar on register / forgot (real app)',
     'register %s => 400 generic page, 0 user, 0 token, 0 mail, no rate-limit hit',
     async (_n, email) => {
       const before = await totals();
-      const rlBefore = (await rlKeys()).length;
+      const rlBefore = new Set(await rlKeys());
       const res = await post('/register', { email, password: PASSWORD });
       expectRefused(res, email);
       expect(await totals()).toEqual(before);
-      expect((await rlKeys()).length).toBe(rlBefore);
+      // DEBT-720: no NEW key (a count also drops when an earlier suite's 60 s window expires).
+      expect((await rlKeys()).filter((k) => !rlBefore.has(k))).toEqual([]);
     },
   );
 

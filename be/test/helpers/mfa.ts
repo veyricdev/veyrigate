@@ -1,6 +1,7 @@
 import type { Provider } from '@nestjs/common';
 import type { Connection } from 'mongoose';
 import { Types } from 'mongoose';
+import { FederatedIdentityService } from '../../src/modules/identity/federated-identity.service';
 import { MFA_KEYRING, MfaKeyring, parseMfaKeys, totpAad } from '../../src/modules/mfa/mfa-crypto';
 import { MfaLoginService } from '../../src/modules/mfa/mfa-login.service';
 import { MfaService } from '../../src/modules/mfa/mfa.service';
@@ -58,5 +59,7 @@ export async function enrollForTest(
 export const mfaTestProviders = (): Provider[] => [
   MfaLoginService,
   MfaService,
+  // Run 102 (D102.3): step 2 attaches the ticket's federated identity.
+  FederatedIdentityService,
   { provide: MFA_KEYRING, useValue: testKeyring() },
 ];

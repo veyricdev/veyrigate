@@ -66,6 +66,7 @@ function harness(opts: { recheck: 'throws' | Date | null }) {
       getOrThrow: () => ({ cookieSecure: false, issuer: 'http://localhost:4000' }),
     } as unknown as ConfigService,
     { send: async () => undefined } as never,
+    { link: async () => ({}) } as never,
   );
   return { svc, sessions, records, throttle };
 }

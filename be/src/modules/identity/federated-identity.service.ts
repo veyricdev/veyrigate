@@ -27,6 +27,14 @@ export class FederatedIdentityService {
     return this.identities.findOne({ provider, providerId }).lean<FederatedIdentity>().exec();
   }
 
+  /** Whether the user has an identity of `provider` (DEBT-622: the Google re-auth button). */
+  async existsForUser(userId: string, provider: string): Promise<boolean> {
+    if (!Types.ObjectId.isValid(userId)) return false;
+    return !!(await this.identities
+      .exists({ userId: new Types.ObjectId(userId), provider })
+      .exec());
+  }
+
   /** Stamp a successful federated login on the identity (B5.2). */
   async touchLastLogin(provider: string, providerId: string, at = new Date()): Promise<void> {
     await this.identities.updateOne({ provider, providerId }, { $set: { lastLoginAt: at } }).exec();

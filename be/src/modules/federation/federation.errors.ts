@@ -17,6 +17,10 @@ export type FederationErrorCode =
   | 'invalid_identity'
   /** Re-authentication demanded but the provider cannot prove it. */
   | 'reauth_required'
+  /** Run 102 (D102.8): provider re-auth of `/account/*` not offered to this account (password / no identity). */
+  | 'reauth_unavailable'
+  /** Run 102 (D102.10): provider re-auth leg proved another session, identity or user. */
+  | 'reauth_failed'
   /** No provider-verified email for a new account. */
   | 'email_unverified'
   /** Account locked (admin or brute-force). */
@@ -25,7 +29,14 @@ export type FederationErrorCode =
   | 'retry';
 
 export class FederationError extends Error {
-  constructor(readonly code: FederationErrorCode) {
+  /**
+   * DEBT-721: set when the failure belongs to a re-auth leg of `/account/*` (already one of the fixed
+   * `reauthReturnTo` pages): the page is rendered in that context with a link back to it.
+   */
+  constructor(
+    readonly code: FederationErrorCode,
+    readonly returnTo?: string,
+  ) {
     super(`federation: ${code}`);
     this.name = 'FederationError';
   }

@@ -7,6 +7,8 @@ import { loadLuaScripts } from '../../database/redis/lua-loader';
 import { RedisService } from '../../database/redis/redis.service';
 import type { PendingMfa } from '../authentication/authentication.service';
 import { LoginThrottleService } from '../authentication/login-throttle.service';
+import { FederatedIdentityService } from '../identity/federated-identity.service';
+import { DuplicateError } from '../identity/identity.errors';
 import { DEFAULT_TENANT_ID } from '../identity/tenant.service';
 import { UserService } from '../identity/user.service';
 import { MAILER, type Mailer } from '../mailer/mailer';
@@ -48,8 +50,26 @@ export type MfaAuditContext = {
   tenantId?: string;
 };
 
+/**
+ * Run 102 (D102.2, DEBT-633): a federated identity to attach once step 2 succeeds. Written only by
+ * the server from the consumed pending link (`POST /auth/link`), never from a request field.
+ */
+export interface MfaLinkIntent {
+  userId: string;
+  provider: string;
+  providerId: string;
+  email: string;
+}
+
 export type MfaCompletion =
-  | { kind: 'signed_in'; sessionId: string; returnTo: string; deviceToken?: string }
+  | {
+      kind: 'signed_in';
+      sessionId: string;
+      returnTo: string;
+      deviceToken?: string;
+      /** D102.6: signed in, but the ticket's identity could not be linked (duplicate / mismatch). */
+      linkRefused?: true;
+    }
   /** `suspended`: authenticator codes are refused after the DEBT-640 cap (fixed text). */
   | { kind: 'wrong'; suspended?: true }
   | { kind: 'restart'; returnTo: string }
@@ -61,7 +81,8 @@ export type MfaCompletion =
  * Step 2 of every sign-in of an enrolled user (run 89, D89.7–D89.9, D89.15): the MFA ticket in Redis
  * (`mfa_pend:{sha256(id)}`, raw id only in the HttpOnly cookie) and ONE completion shared by `/login`,
  * the federation callback and `/auth/link`. Order: user limiter (reserve) -> code (Mongo CAS) ->
- * `DEL` ticket (= 1 wins) -> `establish` -> re-check (lock, password, enrollment) -> audit ->
+ * `DEL` ticket (= 1 wins) -> `establish` -> re-check (lock, password, enrollment) -> link intent of
+ * the ticket, if any (D102.3) -> audit ->
  * throttle success. A Redis/Mongo error propagates (5xx): before the `DEL` the ticket survives and
  * the user can retry; after `establish` the new session is killed first.
  */
@@ -82,6 +103,7 @@ export class MfaLoginService {
     private readonly rateLimit: RateLimitService,
     config: ConfigService,
     @Inject(MAILER) private readonly mailer: Mailer,
+    private readonly identities: FederatedIdentityService,
   ) {
     this.issuer = config.getOrThrow<AppConfig>('app').issuer;
     const secure = config.getOrThrow<SessionConfig>('session').cookieSecure;
@@ -113,8 +135,11 @@ export class MfaLoginService {
     reply.clearCookie(this.cookieName, { ...this.cookieOptions, maxAge: undefined });
   }
 
-  /** Store a ticket (TTL 300 s, fixed). `returnTo` must already be `safeReturnTo`'d. */
-  async start(pending: PendingMfa, returnTo: string): Promise<string> {
+  /**
+   * Store a ticket (TTL 300 s, fixed). `returnTo` must already be `safeReturnTo`'d. `link` (D102.2):
+   * the identity to attach after step 2; it lives and dies with the ticket (single-use, 300 s).
+   */
+  async start(pending: PendingMfa, returnTo: string, link?: MfaLinkIntent): Promise<string> {
     const id = generateToken();
     const key = ticketKey(id);
     const fields: Record<string, string> = {
@@ -131,6 +156,7 @@ export class MfaLoginService {
     if (pending.buckets) fields.buckets = JSON.stringify(pending.buckets);
     if (pending.deviceHash) fields.deviceHash = pending.deviceHash;
     if (pending.deviceLabel) fields.deviceLabel = pending.deviceLabel;
+    if (link) fields.link = JSON.stringify(link);
     const replies = await this.redis.client
       .multi()
       .hset(key, fields)
@@ -323,6 +349,30 @@ export class MfaLoginService {
       });
       return { kind: 'failed' };
     }
+    // D102.3 (DEBT-633): the ticket's identity is attached only now (code right, single winner,
+    // session established, re-check passed). A duplicate (attached elsewhere meanwhile) => signed in,
+    // not linked; any other error kills the new session (fail-closed, no cookie).
+    let linked: MfaLinkIntent | undefined;
+    let linkRefused = false;
+    if (t.link !== undefined) {
+      try {
+        const link = JSON.parse(t.link) as MfaLinkIntent;
+        if (link.userId !== userId) {
+          this.logger.warn('federation link failed: user_mismatch');
+          linkRefused = true;
+        } else {
+          await this.identities.link({ ...link, emailVerified: true });
+          linked = link;
+        }
+      } catch (err) {
+        if (!(err instanceof DuplicateError)) {
+          await this.sessions.revoke(established.id).catch(() => undefined);
+          throw err;
+        }
+        this.logger.warn('federation link failed: duplicate');
+        linkRefused = true;
+      }
+    }
     await this.audit.record({
       actorType: 'user',
       actorId: userId,
@@ -355,6 +405,18 @@ export class MfaLoginService {
         ...audit,
       });
     }
+    if (linked) {
+      await this.audit.record({
+        actorType: 'user',
+        actorId: userId,
+        action: AuditAction.ACCOUNT_LINKED,
+        targetType: 'user',
+        targetId: userId,
+        result: 'success',
+        metadata: { provider: linked.provider, mfa: totp ? 'totp' : 'recovery' },
+        ...audit,
+      });
+    }
     const deviceToken = t.buckets
       ? await this.throttle.onSuccess(
           JSON.parse(t.buckets),
@@ -368,6 +430,7 @@ export class MfaLoginService {
       sessionId: established.id,
       returnTo: t.returnTo,
       ...(deviceToken ? { deviceToken } : {}),
+      ...(linkRefused ? { linkRefused: true as const } : {}),
     };
   }
 }

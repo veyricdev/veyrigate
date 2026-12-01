@@ -74,6 +74,7 @@ import { SessionService } from '../src/modules/sessions/session.service';
 import { CsrfGuard, CsrfService } from '../src/modules/ui/csrf.service';
 import { HtmlExceptionFilter } from '../src/modules/ui/html-exception.filter';
 import { UiController } from '../src/modules/ui/ui.controller';
+import { AccountController } from '../src/modules/ui/account.controller';
 import { UiSessionHelper } from '../src/modules/ui/ui-session.helper';
 import { authzBinding } from './oauth-fixtures';
 import { mfaTestProviders } from './helpers/mfa';
@@ -456,6 +457,7 @@ describe('Federation broker (run 32, B5.1/B5.2) on real Mongo + Redis + mock pro
         TokenController,
         UiController,
         FederationController,
+        AccountController,
         MfaController,
       ],
       providers: [
@@ -2201,24 +2203,731 @@ describe('Federation broker (run 32, B5.1/B5.2) on real Mongo + Redis + mock pro
       expect(cookieOf(leg.res, 'idp_mfa')).toBeUndefined();
     });
 
-    it('run 89 AC9 /auth/link with the right password, account enrolled => NOT linked, MFA ticket instead of a session', async () => {
+    // ---------------------------------------------------------------- run 102 T1 (D102.1–D102.6, DEBT-633)
+    /** Enrolled local account -> Google leg -> right password => MFA ticket (nothing linked yet). */
+    async function mfaLinkLeg() {
       const local = await localUser();
-      await enrollNow(local.sub);
+      const codes = generateRecoveryCodes();
+      const r = await moduleRef
+        .get(MfaService)
+        .enroll(local.sub, MFA_SEED, totpStep(Date.now()) - 10, codes);
+      expect(r.ok).toBe(true);
       const leg = await linkLeg(local.email);
       const res = await submitLink(leg, PASSWORD);
       expect(res.statusCode).toBe(303);
       expect(res.headers.location).toBe('/login/mfa');
       expect(cookieOf(res, SESSION_COOKIE)).toBeUndefined();
-      expect(cookieOf(res, 'idp_mfa')).toBeDefined();
+      const ticket = cookieOf(res, 'idp_mfa')!.value;
+      // D102.5: no identity and no session before step 2.
       await expectNotLinked(leg.sub, local.sub);
-      const done = await finishMfa(cookieOf(res, 'idp_mfa')!.value);
+      expect(await sessions.listByUser(local.sub)).toHaveLength(0);
+      return { local, leg, ticket, codes };
+    }
+
+    /** POST /login/mfa with any code (the form's CSRF token is the HMAC of the ticket). */
+    const postMfa = (ticket: string, code: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/login/mfa',
+        cookies: { idp_mfa: ticket },
+        payload: { _csrf: moduleRef.get(CsrfService).token(ticket), code },
+      });
+    const wrongCode = () => totpAt(MFA_SEED, totpStep(Date.now()) + 40);
+    const linkedAudit = (userId: string) =>
+      auditModel.findOne({ action: 'ACCOUNT_LINKED', targetId: userId }).lean();
+    const expectFi = async (sub: string, userId: string) => {
+      const fi = await fiModel.findOne({ provider: 'google', providerId: sub }).lean();
+      expect(String(fi?.userId)).toBe(userId);
+      expect(await fiModel.countDocuments({ providerId: sub })).toBe(1);
+    };
+
+    it('run 102 T1-1 (AC9 changed): enrolled account, right password => ticket, NOT linked; right TOTP => linked after step 2, ACCOUNT_LINKED {mfa:totp}, code; next Google login => MFA ticket', async () => {
+      const { local, leg, ticket } = await mfaLinkLeg();
+      const done = await finishMfa(ticket);
+      expect(done.statusCode).toBe(303);
+      expect(done.headers.location).toBe(
+        `/authorize?request_id=${encodeURIComponent(leg.requestId)}`,
+      );
+      const sid = cookieOf(done, SESSION_COOKIE)!.value;
+      const live = (await sessions.get(sid))!;
+      expect(live.userId).toBe(local.sub);
+      expect(live.amr).toEqual(['pwd', 'otp', 'mfa']);
+      await expectFi(leg.sub, local.sub);
+      expect(await linkedAudits(local.sub)).toBe(1);
+      const audit = await linkedAudit(local.sub);
+      expect(audit).toMatchObject({
+        actorType: 'user',
+        actorId: local.sub,
+        targetType: 'user',
+        result: 'success',
+        metadata: { provider: 'google', mfa: 'totp' },
+      });
+      // D102.4: written after the sign-in audits.
+      const created = await auditModel
+        .findOne({ action: 'SESSION_CREATED', actorId: local.sub })
+        .sort({ _id: -1 })
+        .lean();
+      expect(String(created!._id) < String(audit!._id)).toBe(true);
+
+      const idToken = await exchange(await resumeToRp(done.headers.location as string, sid));
+      expect(idToken.sub).toBe(local.sub);
+
+      const again = await socialLogin('google', (await rpAuthorize()).requestId, {
+        claims: { sub: leg.sub, email: local.email },
+      });
+      expect(again.res.statusCode).toBe(302);
+      expect(again.res.headers.location).toBe('/login/mfa');
+      expect(cookieOf(again.res, SESSION_COOKIE)).toBeUndefined();
+    });
+
+    it('run 102 T1-2: a recovery code is a valid second factor => linked, MFA_RECOVERY_USED + ACCOUNT_LINKED {mfa:recovery}', async () => {
+      const { local, leg, ticket, codes } = await mfaLinkLeg();
+      const done = await postMfa(ticket, codes[0]);
       expect(done.statusCode).toBe(303);
       expect((await sessions.get(cookieOf(done, SESSION_COOKIE)!.value))!.amr).toEqual([
         'pwd',
-        'otp',
         'mfa',
       ]);
+      await expectFi(leg.sub, local.sub);
+      expect(
+        await auditModel.countDocuments({ action: 'MFA_RECOVERY_USED', targetId: local.sub }),
+      ).toBe(1);
+      expect((await linkedAudit(local.sub))?.metadata).toEqual({
+        provider: 'google',
+        mfa: 'recovery',
+      });
+    });
+
+    it('run 102 T1-3: one wrong TOTP => 400, nothing linked; the right one on the same ticket => linked', async () => {
+      const { local, leg, ticket } = await mfaLinkLeg();
+      const bad = await postMfa(ticket, wrongCode());
+      expect(bad.statusCode).toBe(400);
+      expect(cookieOf(bad, SESSION_COOKIE)).toBeUndefined();
       await expectNotLinked(leg.sub, local.sub);
+      expect((await finishMfa(ticket)).statusCode).toBe(303);
+      await expectFi(leg.sub, local.sub);
+    });
+
+    it('run 102 T1-4: five wrong TOTPs => restart, the intent dies with the ticket; POST /auth/link again => generic page (pending consumed)', async () => {
+      const { local, leg, ticket } = await mfaLinkLeg();
+      let last: Res | undefined;
+      for (let i = 0; i < 5; i++) last = await postMfa(ticket, wrongCode());
+      expect(last!.statusCode).toBe(303);
+      expect(last!.headers.location).toMatch(/^\/login\?returnTo=/);
+      expect(await redis.exists(`mfa_pend:${sha256(ticket)}`)).toBe(0);
+      await expectNotLinked(leg.sub, local.sub);
+      const anon = generateToken();
+      const again = await app.inject({
+        method: 'POST',
+        url: '/auth/link',
+        cookies: { idp_link: leg.link, idp_fed: leg.fed, idp_csrf: anon },
+        payload: { _csrf: moduleRef.get(CsrfService).token(anon), password: PASSWORD },
+      });
+      expectFailedPage(again);
+      await expectNotLinked(leg.sub, local.sub);
+    });
+
+    it('run 102 T1-5: expired ticket (key gone) => back to /login, nothing linked, no session', async () => {
+      const { local, leg, ticket } = await mfaLinkLeg();
+      await redis.del(`mfa_pend:${sha256(ticket)}`);
+      const res = await postMfa(ticket, totpAt(MFA_SEED, totpStep(Date.now())));
+      expect(res.statusCode).toBe(303);
+      expect(res.headers.location).toBe('/login');
+      expect(cookieOf(res, SESSION_COOKIE)).toBeUndefined();
+      await expectNotLinked(leg.sub, local.sub);
+    });
+
+    it('run 102 T1-6: replay of POST /login/mfa after success => /login, still exactly 1 FI and 1 ACCOUNT_LINKED', async () => {
+      const { local, leg, ticket } = await mfaLinkLeg();
+      expect((await finishMfa(ticket)).statusCode).toBe(303);
+      const replay = await postMfa(ticket, totpAt(MFA_SEED, totpStep(Date.now()) + 1));
+      expect(replay.statusCode).toBe(303);
+      expect(replay.headers.location).toBe('/login');
+      expect(cookieOf(replay, SESSION_COOKIE)).toBeUndefined();
+      await expectFi(leg.sub, local.sub);
+      expect(await linkedAudits(local.sub)).toBe(1);
+    });
+
+    it('run 102 T1-7: two parallel POSTs of the same ticket with the right code => exactly 1 session, 1 FI, 1 audit', async () => {
+      const { local, leg, ticket } = await mfaLinkLeg();
+      const code = totpAt(MFA_SEED, totpStep(Date.now()));
+      const results = await Promise.all([postMfa(ticket, code), postMfa(ticket, code)]);
+      expect(results.filter((r) => cookieOf(r, SESSION_COOKIE)?.value).length).toBe(1);
+      expect(await sessions.listByUser(local.sub)).toHaveLength(1);
+      await expectFi(leg.sub, local.sub);
+      expect(await linkedAudits(local.sub)).toBe(1);
+    });
+
+    it('run 102 T1-8: email moved to another enrolled user between callback and POST => that user signs in after step 2, nothing linked to either', async () => {
+      const victim = await localUser();
+      const leg = await linkLeg(victim.email);
+      await users.changeEmail(victim.sub, `${RUN}-moved102-${seq}@example.com`);
+      const other = await users.create({ email: victim.email, password: 'other password 456' });
+      await users.verifyEmail(other.sub);
+      await moduleRef.get(UserTenantService).addMembership(other.sub, DEFAULT_TENANT_ID);
+      await enrollNow(other.sub);
+      const res = await submitLink(leg, 'other password 456');
+      expect(res.headers.location).toBe('/login/mfa');
+      const ticket = cookieOf(res, 'idp_mfa')!.value;
+      // D102.2: the ticket carries no intent at all.
+      expect(await redis.hexists(`mfa_pend:${sha256(ticket)}`, 'link')).toBe(0);
+      const done = await finishMfa(ticket);
+      expect(done.statusCode).toBe(303);
+      expect((await sessions.get(cookieOf(done, SESSION_COOKIE)!.value))!.userId).toBe(other.sub);
+      await expectNotLinked(leg.sub, victim.sub);
+      await expectNotLinked(leg.sub, other.sub);
+    });
+
+    it('run 102 T1-9: the identity is attached to another user between POST and step 2 => signed in, "could not be linked" page, no ACCOUNT_LINKED', async () => {
+      const { local, leg, ticket } = await mfaLinkLeg();
+      const thief = await localUser();
+      await moduleRef
+        .get(FederatedIdentityService)
+        .link({ userId: thief.sub, provider: 'google', providerId: leg.sub });
+      const done = await finishMfa(ticket);
+      expect(done.statusCode).toBe(400);
+      expect(done.headers['cache-control']).toBe('no-store');
+      expect(done.body).toContain('You are signed in, but the account could not be linked.');
+      expect(done.body).toContain(
+        `href="/authorize?request_id=${encodeURIComponent(leg.requestId)}"`,
+      );
+      expect((await sessions.get(cookieOf(done, SESSION_COOKIE)!.value))!.userId).toBe(local.sub);
+      expect(String((await fiModel.findOne({ providerId: leg.sub }).lean())?.userId)).toBe(
+        thief.sub,
+      );
+      expect(await fiModel.countDocuments({ userId: local.sub })).toBe(0);
+      expect(await linkedAudits(local.sub)).toBe(0);
+    });
+
+    it('run 102 T1-10/11/12: lock, password change, or MFA reset + re-enroll between the two steps => failed, nothing linked, no session', async () => {
+      const change = {
+        lock: (id: string) =>
+          users.updateStatus(id, { lockedUntil: new Date(Date.now() + 60_000) }),
+        password: (id: string) =>
+          userModel.updateOne(
+            { _id: new mongoose.Types.ObjectId(id) },
+            { $set: { passwordHash: 'changed-elsewhere' } },
+          ),
+        reenroll: async (id: string) => {
+          const mfa = moduleRef.get(MfaService);
+          const state = await mfa.state(id);
+          expect(state.enrolled && (await mfa.disable(id, state.enrolledAt))).toBe(true);
+          await new Promise((r) => setTimeout(r, 5));
+          expect(
+            (await mfa.enroll(id, MFA_SEED, totpStep(Date.now()) - 10, generateRecoveryCodes())).ok,
+          ).toBe(true);
+        },
+      };
+      for (const [what, apply] of Object.entries(change)) {
+        const { local, leg, ticket } = await mfaLinkLeg();
+        await apply(local.sub);
+        const res = await finishMfa(ticket);
+        // A re-enrolled factor refuses the old ticket's code (400) or fails the re-check (401).
+        expect(what === 'reenroll' ? [400, 401] : [401]).toContain(res.statusCode);
+        expect(cookieOf(res, SESSION_COOKIE)).toBeUndefined();
+        expect(await sessions.listByUser(local.sub)).toHaveLength(0);
+        await expectNotLinked(leg.sub, local.sub);
+      }
+    });
+
+    it('run 102 T1-13: identities.link failing (not a duplicate) => 500, the new session is killed, no session cookie, nothing linked', async () => {
+      const { local, leg, ticket } = await mfaLinkLeg();
+      jest
+        .spyOn(moduleRef.get(FederatedIdentityService), 'link')
+        .mockRejectedValueOnce(new Error('mongo down'));
+      const res = await finishMfa(ticket);
+      expect(res.statusCode).toBe(500);
+      expect(cookieOf(res, SESSION_COOKIE)).toBeUndefined();
+      expect(await sessions.listByUser(local.sub)).toHaveLength(0);
+      await expectNotLinked(leg.sub, local.sub);
+    });
+
+    it('run 102 T1-14: exposure: /login/mfa HTML, logs and audits never carry the provider id or the pending email', async () => {
+      const logged: string[] = [];
+      for (const level of ['log', 'warn', 'error', 'debug', 'verbose'] as const) {
+        jest.spyOn(Logger.prototype, level).mockImplementation((...args: unknown[]) => {
+          logged.push(JSON.stringify(args));
+        });
+      }
+      const { local, leg, ticket } = await mfaLinkLeg();
+      const page = await app.inject({
+        method: 'GET',
+        url: '/login/mfa',
+        cookies: { idp_mfa: ticket },
+      });
+      expect(page.statusCode).toBe(200);
+      // Duplicate path too (logs `duplicate`).
+      const thief = await localUser();
+      await moduleRef
+        .get(FederatedIdentityService)
+        .link({ userId: thief.sub, provider: 'google', providerId: leg.sub });
+      expect((await finishMfa(ticket)).statusCode).toBe(400);
+      expect(logged.some((l) => l.includes('federation link failed: duplicate'))).toBe(true);
+      const audits = JSON.stringify(
+        await auditModel.find({ $or: [{ actorId: local.sub }, { targetId: local.sub }] }).lean(),
+      );
+      for (const secret of [leg.sub, local.email, leg.link]) {
+        expect(page.body.includes(secret)).toBe(false);
+        for (const l of logged) expect(l.includes(secret)).toBe(false);
+        expect(audits.includes(secret)).toBe(false);
+      }
+    });
+  });
+
+  // ------------------------------------------------------------------ run 102 T2 (D102.7–D102.15)
+  describe('run 102 T2: Google re-authentication of /account/* for passwordless accounts (DEBT-622)', () => {
+    const nowSec = () => Math.floor(Date.now() / 1000);
+    const STALE_MS = 360_000;
+    const SEED = Buffer.from('r102-reauth-seed-01!', 'ascii');
+    let n = 0;
+
+    /** A user with (by default) no password, a Google identity and a session authenticated 6' ago. */
+    async function account(opts: { password?: string; google?: boolean } = {}) {
+      const email = `${RUN}-ra-${++n}@example.com`;
+      const sub = `${RUN}-ra-sub-${n}-${generateToken(4)}`;
+      const user = await users.create(
+        opts.password ? { email, password: opts.password } : { email, emailVerifiedAt: new Date() },
+      );
+      if (opts.password) await users.verifyEmail(user.sub);
+      await moduleRef.get(UserTenantService).addMembership(user.sub, DEFAULT_TENANT_ID);
+      if (opts.google !== false) {
+        await moduleRef.get(FederatedIdentityService).link({
+          userId: user.sub,
+          provider: 'google',
+          providerId: sub,
+          email,
+          emailVerified: true,
+        });
+      }
+      const s = await sessions.create(user.sub, DEFAULT_TENANT_ID, {
+        amr: ['fed'],
+        authTime: Date.now() - STALE_MS,
+      });
+      return { userId: user.sub, email, sub, sid: s.id, ref: s.session.ref };
+    }
+    type Account = Awaited<ReturnType<typeof account>>;
+
+    const googleOrigin = () => new URL(registry.google.authorizeUrl).origin;
+    const markOf = (ref: string) => redis.exists(`sess_reauth:${ref}`);
+    const stateCount = async () => (await redis.keys('fed_state:*')).length;
+    const csrfOf = (identity: string) => moduleRef.get(CsrfService).token(identity);
+    const page = (sid: string, url = '/account/sessions') =>
+      app.inject({ method: 'GET', url, cookies: { [SESSION_COOKIE]: sid } });
+    const revokeOthers = (sid: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/account/sessions/revoke-others',
+        cookies: { [SESSION_COOKIE]: sid },
+        payload: { _csrf: csrfOf(sid) },
+      });
+    /** DEBT-721: a failed leg renders in the account context, never the sign-in wording. */
+    const expectReauthPage = (
+      res: Res,
+      status: number,
+      text: string,
+      back = '/account/sessions',
+    ) => {
+      expect(res.statusCode).toBe(status);
+      expect(res.body).toContain('<h1>Confirmation failed</h1>');
+      expect(res.body).toContain(text);
+      expect(res.body).toContain(`href="${back}">Back to your account</a>`);
+      expect(res.body).not.toContain('Sign-in failed');
+      expect(res.body).not.toContain('another sign-in method');
+      expect(res.body).not.toContain('/login');
+    };
+    const failedAudits = (userId: string, reason: string) =>
+      auditModel.countDocuments({
+        action: 'AUTH_REAUTH_FAILED',
+        targetId: userId,
+        reason,
+        metadata: { provider: 'google', via: 'federation' },
+      });
+
+    async function reauthStart(
+      sid: string,
+      payload: Record<string, string> = {},
+      provider = 'google',
+    ) {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/auth/${provider}/reauth`,
+        cookies: { [SESSION_COOKIE]: sid },
+        payload: { _csrf: csrfOf(sid), ...payload },
+      });
+      const location =
+        res.statusCode === 303 && String(res.headers.location).startsWith('http')
+          ? new URL(res.headers.location as string)
+          : undefined;
+      return { res, location, fed: cookieOf(res, 'idp_fed')?.value };
+    }
+
+    /** Start -> Google approves (fresh `auth_time` unless told otherwise) -> callback, same browser. */
+    async function reauthLeg(
+      u: Account,
+      opts: {
+        authTime?: number | null;
+        sub?: string;
+        returnTo?: string;
+        cookies?: Record<string, string>;
+        before?: () => Promise<unknown>;
+      } = {},
+    ) {
+      const s = await reauthStart(
+        u.sid,
+        opts.returnTo !== undefined ? { returnTo: opts.returnTo } : {},
+      );
+      expect(s.res.statusCode).toBe(303);
+      const claims: Record<string, unknown> = { sub: opts.sub ?? u.sub, email: u.email };
+      if (opts.authTime !== null) claims.auth_time = opts.authTime ?? nowSec();
+      const g = grant('google', s.location!, { claims });
+      await opts.before?.();
+      const res = await callback('google', g, {
+        idp_fed: s.fed!,
+        [SESSION_COOKIE]: u.sid,
+        ...opts.cookies,
+      });
+      return { res, g, fed: s.fed!, start: s };
+    }
+
+    it('T2-1 happy: form + CSP form-action Google; POST => Google max_age=0/nonce/S256; fresh auth_time => mark, back to the page; revoke-others works; authTime/amr/ref unchanged', async () => {
+      const u = await account();
+      const other = await sessions.create(u.userId, DEFAULT_TENANT_ID, { amr: ['fed'] });
+      const before = (await sessions.get(u.sid))!;
+
+      const p = await page(u.sid);
+      expect(p.statusCode).toBe(200);
+      expect(p.headers['content-security-policy']).toBe(buildCsp({ formAction: [googleOrigin()] }));
+      expect(p.body).toContain('action="/auth/google/reauth"');
+      expect(p.body).toContain('name="returnTo" value="/account/sessions"');
+      expect(p.body).toContain('Confirm with Google');
+      expect(p.body).not.toContain('action="/account/sessions/revoke-others"');
+      expect((await revokeOthers(u.sid)).statusCode).toBe(400);
+
+      const leg = await reauthLeg(u);
+      const q = Object.fromEntries(leg.start.location!.searchParams);
+      expect(leg.start.location!.origin + leg.start.location!.pathname).toBe(
+        registry.google.authorizeUrl,
+      );
+      expect(leg.start.res.headers['cache-control']).toBe('no-store');
+      expect(q).toMatchObject({
+        max_age: '0',
+        code_challenge_method: 'S256',
+        redirect_uri: `${ISSUER}/auth/google/callback`,
+      });
+      expect(q.nonce && q.state && q.code_challenge).toBeTruthy();
+      expect(leg.res.statusCode).toBe(302);
+      expect(leg.res.headers.location).toBe('/account/sessions');
+      expect(cookieOf(leg.res, SESSION_COOKIE)).toBeUndefined();
+      expect(await markOf(u.ref)).toBe(1);
+
+      const after = (await sessions.get(u.sid))!;
+      expect(after.ref).toBe(before.ref);
+      expect(after.authTime).toBe(before.authTime);
+      expect(after.amr).toEqual(['fed']);
+      expect(after.mfaAt).toBeUndefined();
+
+      const fresh = await page(u.sid);
+      expect(fresh.body).toContain('action="/account/sessions/revoke-others"');
+      expect(fresh.body).not.toContain('/auth/google/reauth');
+      const done = await revokeOthers(u.sid);
+      expect(done.statusCode).toBe(303);
+      expect(done.headers.location).toBe('/account/sessions?done=others');
+      expect(await sessions.get(other.id)).toBeNull();
+      expect(await sessions.get(u.sid)).not.toBeNull();
+    });
+
+    it('T2-2 stale or missing Google auth_time => reauth_required page, no mark, still refused', async () => {
+      for (const authTime of [nowSec() - 120, null]) {
+        const u = await account();
+        const leg = await reauthLeg(u, { authTime });
+        expectReauthPage(leg.res, 400, 'The provider did not confirm a fresh sign-in.');
+        expect(await markOf(u.ref)).toBe(0);
+        expect((await revokeOthers(u.sid)).statusCode).toBe(400);
+      }
+    });
+
+    it('T2-2b DEBT-721: a failure of a leg started from /account/mfa links back to /account/mfa', async () => {
+      const u = await account();
+      const leg = await reauthLeg(u, { authTime: nowSec() - 120, returnTo: '/account/mfa' });
+      expectReauthPage(leg.res, 400, 'did not confirm a fresh sign-in', '/account/mfa');
+    });
+
+    it('T2-3 the Google identity of ANOTHER user => identity_mismatch audit, no mark, session untouched', async () => {
+      const u = await account();
+      const b = await account();
+      const before = (await sessions.get(u.sid))!;
+      const leg = await reauthLeg(u, { sub: b.sub });
+      expect(leg.res.statusCode).toBe(400);
+      expectReauthPage(leg.res, 400, 'The confirmation could not be completed.');
+      expect(await failedAudits(u.userId, 'identity_mismatch')).toBe(1);
+      expect(await markOf(u.ref)).toBe(0);
+      expect(await markOf(b.ref)).toBe(0);
+      const after = (await sessions.get(u.sid))!;
+      expect([after.authTime, after.amr]).toEqual([before.authTime, before.amr]);
+      const audit = JSON.stringify(
+        await auditModel.find({ action: 'AUTH_REAUTH_FAILED', targetId: u.userId }).lean(),
+      );
+      for (const s of [u.email, b.sub, u.sub, leg.g.state]) expect(audit.includes(s)).toBe(false);
+    });
+
+    it('T2-4 an unknown Google sub carrying the user email => refused; no user, no identity, no pending link', async () => {
+      const u = await account();
+      const counts = async () => [
+        await userModel.countDocuments({}),
+        await fiModel.countDocuments({}),
+        (await redis.keys('fed_link:*')).length,
+      ];
+      const before = await counts();
+      const leg = await reauthLeg(u, { sub: `${RUN}-stranger-${generateToken(4)}` });
+      expect(leg.res.statusCode).toBe(400);
+      expect(cookieOf(leg.res, 'idp_link')).toBeUndefined();
+      expect(await counts()).toEqual(before);
+      expect(await failedAudits(u.userId, 'identity_mismatch')).toBe(1);
+      expect(await markOf(u.ref)).toBe(0);
+    });
+
+    it('T2-5 missing or wrong _csrf => 403, no state created', async () => {
+      const u = await account();
+      const states = await stateCount();
+      for (const payload of [{}, { _csrf: csrfOf('someone-else') }]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/auth/google/reauth',
+          cookies: { [SESSION_COOKIE]: u.sid },
+          payload,
+        });
+        expect(res.statusCode).toBe(403);
+      }
+      expect(await stateCount()).toBe(states);
+    });
+
+    it('T2-6 no session (anonymous or dead cookie) => 303 /login, no state, never 5xx', async () => {
+      const states = await stateCount();
+      const anon = generateToken();
+      const res = await app.inject({
+        method: 'POST',
+        url: '/auth/google/reauth',
+        cookies: { idp_csrf: anon },
+        payload: { _csrf: csrfOf(anon), returnTo: '/account/mfa' },
+      });
+      expect(res.statusCode).toBe(303);
+      expect(res.headers.location).toBe('/login?returnTo=%2Faccount%2Fmfa');
+      const dead = generateToken();
+      const res2 = await reauthStart(dead, { returnTo: '//evil.example' });
+      expect(res2.res.statusCode).toBe(303);
+      expect(res2.res.headers.location).toBe('/login?returnTo=%2Faccount%2Fsessions');
+      expect(await stateCount()).toBe(states);
+    });
+
+    it('T2-7 an account WITH a password (and a Google identity) => refused, no state; its page keeps the password field', async () => {
+      const u = await account({ password: 'local password 123' });
+      const p = await page(u.sid);
+      expect(p.body).toContain('Enter your current password to sign out a session');
+      expect(p.body).not.toContain('/auth/google/reauth');
+      const states = await stateCount();
+      const s = await reauthStart(u.sid);
+      expect(s.res.statusCode).toBe(400);
+      expectReauthPage(s.res, 400, 'This confirmation is not available for this account.');
+      expect(await stateCount()).toBe(states);
+    });
+
+    it('T2-8 GitHub => reauth_required; no Google identity or Google disabled => no button, refused, no state', async () => {
+      const u = await account();
+      const states = await stateCount();
+      const gh = await reauthStart(u.sid, {}, 'github');
+      expect(gh.res.statusCode).toBe(400);
+      expectReauthPage(gh.res, 400, 'The provider did not confirm a fresh sign-in.');
+
+      const ghOnly = await account({ google: false });
+      const p = await page(ghOnly.sid);
+      expect(p.body).not.toContain('/auth/google/reauth');
+      expect(p.body).toContain('href="/forgot"');
+      expect(p.headers['content-security-policy']).toBeUndefined();
+      expect((await reauthStart(ghOnly.sid)).res.statusCode).toBe(400);
+
+      registry.google.enabled = false;
+      expect((await page(u.sid)).body).not.toContain('/auth/google/reauth');
+      expect((await reauthStart(u.sid)).res.statusCode).toBe(404);
+      expect(await stateCount()).toBe(states);
+    });
+
+    it('T2-9 returnTo: only the exact /account/sessions or /account/mfa; anything else => /account/sessions; the callback query is ignored', async () => {
+      const u = await account();
+      expect((await reauthLeg(u, { returnTo: '/account/mfa' })).res.headers.location).toBe(
+        '/account/mfa',
+      );
+      for (const returnTo of [
+        '//evil.example',
+        'https://evil.example',
+        '/authorize?request_id=x',
+        '/account/sessions/../x',
+        '/account/apps',
+        '/account/sessions?x=1',
+      ]) {
+        expect([returnTo, (await reauthLeg(u, { returnTo })).res.headers.location]).toEqual([
+          returnTo,
+          '/account/sessions',
+        ]);
+      }
+      const s = await reauthStart(u.sid, { returnTo: '/account/mfa' });
+      const g = grant('google', s.location!, { claims: { sub: u.sub, auth_time: nowSec() } });
+      const res = await callback(
+        'google',
+        { ...g, returnTo: 'https://evil.example' },
+        { idp_fed: s.fed!, [SESSION_COOKIE]: u.sid },
+      );
+      expect(res.headers.location).toBe('/account/mfa');
+    });
+
+    it('T2-10 state replay => 400; missing or foreign idp_fed => 400 and the state is burnt', async () => {
+      const u = await account();
+      const leg = await reauthLeg(u);
+      expect(leg.res.statusCode).toBe(302);
+      const replay = await callback('google', leg.g, { idp_fed: leg.fed, [SESSION_COOKIE]: u.sid });
+      expect(replay.statusCode).toBe(400);
+      for (const fed of [undefined, generateToken()]) {
+        const v = await account();
+        const s = await reauthStart(v.sid);
+        const g = grant('google', s.location!, { claims: { sub: v.sub, auth_time: nowSec() } });
+        const res = await callback('google', g, {
+          ...(fed ? { idp_fed: fed } : {}),
+          [SESSION_COOKIE]: v.sid,
+        });
+        expect(res.statusCode).toBe(400);
+        expect(await markOf(v.ref)).toBe(0);
+        const again = await callback('google', g, { idp_fed: s.fed!, [SESSION_COOKIE]: v.sid });
+        expect(again.statusCode).toBe(400);
+        expect(await markOf(v.ref)).toBe(0);
+      }
+    });
+
+    it('T2-11 callback carrying ANOTHER session (other user signed in in this browser) => session_mismatch, no mark for anyone', async () => {
+      const u = await account();
+      const b = await account();
+      const leg = await reauthLeg(u, { cookies: { [SESSION_COOKIE]: b.sid } });
+      expect(leg.res.statusCode).toBe(400);
+      expect(await failedAudits(u.userId, 'session_mismatch')).toBe(1);
+      expect(await markOf(u.ref)).toBe(0);
+      expect(await markOf(b.ref)).toBe(0);
+      const noCookie = await account();
+      const s = await reauthStart(noCookie.sid);
+      const g = grant('google', s.location!, {
+        claims: { sub: noCookie.sub, auth_time: nowSec() },
+      });
+      expect((await callback('google', g, { idp_fed: s.fed! })).statusCode).toBe(400);
+      expect(await failedAudits(noCookie.userId, 'session_mismatch')).toBe(1);
+    });
+
+    it('T2-11b (tester) callback carrying a SIBLING session of the SAME user => session_mismatch (sessionRef binding), no mark for either', async () => {
+      const u = await account();
+      const sibling = await sessions.create(u.userId, DEFAULT_TENANT_ID, {
+        amr: ['fed'],
+        authTime: Date.now() - STALE_MS,
+      });
+      const leg = await reauthLeg(u, { cookies: { [SESSION_COOKIE]: sibling.id } });
+      expect(leg.res.statusCode).toBe(400);
+      expect(await failedAudits(u.userId, 'session_mismatch')).toBe(1);
+      expect(await markOf(u.ref)).toBe(0);
+      expect(await markOf(sibling.session.ref)).toBe(0);
+      expect((await revokeOthers(sibling.id)).statusCode).toBe(400);
+    });
+
+    it('T2-12 the session is revoked between start and callback => session_mismatch, no mark', async () => {
+      const u = await account();
+      const leg = await reauthLeg(u, { before: () => sessions.revoke(u.sid) });
+      expect(leg.res.statusCode).toBe(400);
+      expect(await failedAudits(u.userId, 'session_mismatch')).toBe(1);
+      expect(await markOf(u.ref)).toBe(0);
+    });
+
+    it('T2-13 the user is locked between start and callback => 403, locked audit, no mark', async () => {
+      const u = await account();
+      const leg = await reauthLeg(u, {
+        before: () => users.updateStatus(u.userId, { lockedUntil: new Date(Date.now() + 60_000) }),
+      });
+      expectReauthPage(leg.res, 403, 'Sign-in is not possible for this account.');
+      expect(await failedAudits(u.userId, 'locked')).toBe(1);
+      expect(await markOf(u.ref)).toBe(0);
+    });
+
+    it('T2-14 the mark lives <= 300 s and only for THIS session; once gone the confirmation is needed again', async () => {
+      const u = await account();
+      expect((await reauthLeg(u)).res.statusCode).toBe(302);
+      const ttl = await redis.pttl(`sess_reauth:${u.ref}`);
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(300_000);
+      const sibling = await sessions.create(u.userId, DEFAULT_TENANT_ID, {
+        amr: ['fed'],
+        authTime: Date.now() - STALE_MS,
+      });
+      expect((await page(sibling.id)).body).toContain('/auth/google/reauth');
+      expect((await revokeOthers(sibling.id)).statusCode).toBe(400);
+      await redis.del(`sess_reauth:${u.ref}`);
+      expect((await page(u.sid)).body).toContain('/auth/google/reauth');
+      expect((await revokeOthers(u.sid)).statusCode).toBe(400);
+    });
+
+    it('T2-15 the mark never satisfies an RP max_age: /authorize max_age=60 on that session => /login', async () => {
+      const u = await account();
+      expect((await reauthLeg(u)).res.statusCode).toBe(302);
+      expect(await markOf(u.ref)).toBe(1);
+      await rpAuthorize({ max_age: '60' }, u.sid);
+    });
+
+    it('T2-16 Google-only user with MFA: button on /account/mfa; mark + code => turned off; mark without a code => 400', async () => {
+      const u = await account();
+      expect(
+        (
+          await moduleRef
+            .get(MfaService)
+            .enroll(u.userId, SEED, totpStep(Date.now()) - 10, generateRecoveryCodes())
+        ).ok,
+      ).toBe(true);
+      const disable = (code?: string) =>
+        app.inject({
+          method: 'POST',
+          url: '/account/mfa/disable',
+          cookies: { [SESSION_COOKIE]: u.sid },
+          payload: { _csrf: csrfOf(u.sid), ...(code ? { code } : {}) },
+        });
+      const p = await page(u.sid, '/account/mfa');
+      expect(p.body).toContain('action="/auth/google/reauth"');
+      expect(p.body).toContain('name="returnTo" value="/account/mfa"');
+      expect(p.headers['content-security-policy']).toBe(buildCsp({ formAction: [googleOrigin()] }));
+      expect((await disable(totpAt(SEED, totpStep(Date.now())))).statusCode).toBe(400);
+      expect(await moduleRef.get(MfaService).state(u.userId)).toMatchObject({ enrolled: true });
+
+      expect((await reauthLeg(u, { returnTo: '/account/mfa' })).res.headers.location).toBe(
+        '/account/mfa',
+      );
+      const noCode = await disable();
+      expect(noCode.statusCode).toBe(400);
+      expect(noCode.body).toContain('Enter a code');
+      const off = await disable(totpAt(SEED, totpStep(Date.now())));
+      expect(off.statusCode).toBe(200);
+      expect(off.body).toContain('Two-step verification is off');
+      expect(await moduleRef.get(MfaService).state(u.userId)).toMatchObject({ enrolled: false });
+    });
+
+    it('T2-17 Redis failing to write the mark => 500, no fake success, no mark', async () => {
+      const u = await account();
+      jest.spyOn(sessions, 'markReauthenticated').mockRejectedValueOnce(new Error('redis down'));
+      const leg = await reauthLeg(u);
+      expect(leg.res.statusCode).toBe(500);
+      expect(leg.res.headers.location).toBeUndefined();
+      expect(await markOf(u.ref)).toBe(0);
+    });
+
+    it('T2-18 Google answers error=access_denied => page back to the account page, never /login?returnTo=/authorize', async () => {
+      const u = await account();
+      const s = await reauthStart(u.sid);
+      const res = await callback(
+        'google',
+        { state: s.location!.searchParams.get('state')!, error: 'access_denied' },
+        { idp_fed: s.fed!, [SESSION_COOKIE]: u.sid },
+      );
+      expectReauthPage(res, 400, 'The confirmation with the provider was cancelled.');
+      expect(await markOf(u.ref)).toBe(0);
     });
   });
 
@@ -2941,6 +3650,7 @@ describe('Federation broker (run 32, B5.1/B5.2) on real Mongo + Redis + mock pro
           { provide: MfaLoginService, useValue: moduleRef.get(MfaLoginService) },
           { provide: RateLimitService, useValue: moduleRef.get(RateLimitService) },
           { provide: CsrfService, useValue: moduleRef.get(CsrfService) },
+          { provide: SessionService, useValue: moduleRef.get(SessionService) },
           { provide: ConfigService, useValue: secureCfg },
           SessionCookie,
           CsrfGuard,

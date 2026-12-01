@@ -7,11 +7,8 @@ import type { ProviderName } from './providers';
 /** TTL of the IdP's own provider-leg `state` (F5): 10 min, fixed, single-use. */
 export const FED_STATE_TTL_MS = 10 * 60 * 1000;
 
-/** What the IdP remembers about one provider leg (spec §9.9 step 2). Never logged. */
-export interface FederationStateRecord {
+interface FederationStateBase {
   provider: ProviderName;
-  /** The resumable `/authorize` context this leg belongs to (only peeked, never consumed here). */
-  requestId: string;
   codeVerifier: string;
   nonce: string;
   /** sha256 of the `idp_fed` browser-binding cookie (anti login-CSRF). */
@@ -19,6 +16,30 @@ export interface FederationStateRecord {
   /** The context's `reauthAfter` (ms epoch, `prompt=login`/`max_age`, DEBT-189 F2). */
   reauthAfter?: number;
 }
+
+/** What the IdP remembers about one sign-in provider leg (spec §9.9 step 2). Never logged. */
+export interface FederationLoginState extends FederationStateBase {
+  /** Absent on records written before run 102 (= `login`, D102.9). */
+  kind?: 'login';
+  /** The resumable `/authorize` context this leg belongs to (only peeked, never consumed here). */
+  requestId: string;
+}
+
+/**
+ * Run 102 (D102.9, DEBT-622): a Google re-authentication leg of one live session for `/account/*`.
+ * Never signs in, provisions or links; only marks that session (`sess_reauth:{ref}`).
+ */
+export interface FederationReauthState extends FederationStateBase {
+  kind: 'reauth';
+  /** = `Session.ref` (sha256 of the session cookie) that started the leg; never the raw cookie. */
+  sessionRef: string;
+  userId: string;
+  /** Already reduced to the fixed `/account/*` set. */
+  returnTo: string;
+  reauthAfter: number;
+}
+
+export type FederationStateRecord = FederationLoginState | FederationReauthState;
 
 /** Keyed by sha256(state): the raw state only travels through the browser/provider. */
 const stateKey = (state: string): string => `fed_state:${sha256(state)}`;

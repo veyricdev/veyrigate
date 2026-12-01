@@ -9,6 +9,8 @@ import { AuthenticationService } from '../authentication/authentication.service'
 import type { AuthorizeRequestContextService } from '../oauth/authorize/authorize-request-context.service';
 import { AuditAction } from '../security/audit/audit-action.enum';
 import type { AuditService } from '../security/audit/audit.service';
+import type { FederationProviders } from '../federation/providers';
+import type { FederatedIdentityService } from '../identity/federated-identity.service';
 import { UiSessionHelper } from './ui-session.helper';
 
 /** Run 89 T0 (DEBT-632): the shared session helper of the HTML controllers. */
@@ -23,15 +25,21 @@ describe('UiSessionHelper', () => {
     hit: RateLimitService['hit'] = async () => ({ allowed: true, retryAfterSec: 0, exceeded: [] }),
     auth: Partial<Record<'hasPassword' | 'verifyCurrentPassword', unknown>> = {},
     records: unknown[] = [],
+    extra: { marked?: Set<string>; providers?: unknown; identities?: unknown } = {},
   ) =>
     new UiSessionHelper(
-      { get } as unknown as SessionService,
+      {
+        get,
+        reauthenticatedRecently: async (ref: string) => extra.marked?.has(ref) ?? false,
+      } as unknown as SessionService,
       cookie,
       { hit } as unknown as RateLimitService,
       config,
       auth as unknown as AuthenticationService,
       { record: async (e: unknown) => void records.push(e) } as unknown as AuditService,
       { peek: async () => null } as unknown as AuthorizeRequestContextService,
+      extra.providers as FederationProviders | undefined,
+      extra.identities as FederatedIdentityService | undefined,
     );
   const reply = () => {
     const cleared: string[] = [];
@@ -207,6 +215,62 @@ describe('UiSessionHelper', () => {
       });
       expect((again.out as HttpException).getStatus()).toBe(429);
       expect(again.records).toHaveLength(0);
+    });
+  });
+
+  describe('run 102 (D102.11/D102.13): Google re-auth mark and button', () => {
+    const stale = { ref: 'r1', userId: 'u1', authTime: Date.now() - 400_000 } as Session;
+    const opts = {
+      audit: { action: AuditAction.AUTH_REAUTH_FAILED, targetType: 'user', metadata: {} },
+      noPasswordMessage: 'NO-PW',
+    };
+
+    it('isFresh: window first (no mark lookup), else only the mark of THIS session ref', async () => {
+      const marked = new Set(['r1']);
+      const helper = make(async () => null, undefined, {}, [], { marked });
+      expect(await helper.isFresh(stale)).toBe(true);
+      expect(await helper.isFresh({ ...stale, ref: 'other' })).toBe(false);
+      const fresh = { ...stale, ref: 'none', authTime: Date.now() } as Session;
+      expect(await helper.isFresh(fresh)).toBe(true);
+    });
+
+    it('reauth: a marked passwordless session passes (also alwaysPassword); unmarked => NO-PW', async () => {
+      const auth = { hasPassword: async () => false };
+      const marked = make(async () => null, undefined, auth, [], { marked: new Set(['r1']) });
+      const req = { headers: {} } as unknown as HttpRequest;
+      expect(await marked.reauth(req, stale, undefined, { ...opts, alwaysPassword: true })).toEqual(
+        { ok: true },
+      );
+      const plain = make(async () => null, undefined, auth);
+      expect(await plain.reauth(req, stale, undefined, opts)).toMatchObject({ error: 'NO-PW' });
+    });
+
+    it('reauth: the mark never replaces the password of an account that has one (alwaysPassword)', async () => {
+      const helper = make(async () => null, undefined, { hasPassword: async () => true }, [], {
+        marked: new Set(['r1']),
+      });
+      const req = { headers: {} } as unknown as HttpRequest;
+      expect(
+        await helper.reauth(req, stale, undefined, { ...opts, alwaysPassword: true }),
+      ).toMatchObject({ ok: false, status: 400 });
+    });
+
+    it('googleReauthOrigin: Google enabled + identity => origin; otherwise null', async () => {
+      const google = { enabled: true, authorizeUrl: 'https://accounts.example/o/auth?x=1' };
+      const providers = { google, github: { enabled: true } };
+      const has = (v: boolean) => ({ existsForUser: async () => v });
+      const origin = (p: unknown, i: unknown) =>
+        make(async () => null, undefined, {}, [], {
+          providers: p,
+          identities: i,
+        }).googleReauthOrigin('u1');
+      expect(await origin(providers, has(true))).toBe('https://accounts.example');
+      expect(await origin(providers, has(false))).toBeNull();
+      expect(
+        await origin({ ...providers, google: { ...google, enabled: false } }, has(true)),
+      ).toBeNull();
+      expect(await origin(undefined, has(true))).toBeNull();
+      expect(await origin(providers, undefined)).toBeNull();
     });
   });
 });

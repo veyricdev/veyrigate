@@ -1,16 +1,17 @@
 <h1><%= it.title %></h1><% if (it.notice) { %><p role="status"><%= it.notice %></p><% } %><% if (it.error) { %><p role="alert"><%= it.error %></p><% } %>
+<% const canAct = it.reauth === 'fresh' || it.reauth === 'password'; %>
 <% const confirm = () => it.reauth === 'password' ? '<label>Current password<input name="current_password" type="password" maxlength="128" autocomplete="current-password" required></label>' : ''; %>
-<% if (it.reauth === 'impossible') { %><p><%= it.noPasswordMessage %></p><% } else if (it.reauth === 'password') { %><p>Enter your current password to sign out a session or forget a device.</p><% } %>
+<% if (it.reauth === 'google') { %><p>To sign out a session or forget a device, first confirm it is you with Google.</p><form method="post" action="/auth/google/reauth"><input type="hidden" name="_csrf" value="<%= it.csrf %>"><input type="hidden" name="returnTo" value="/account/sessions"><button type="submit">Confirm with Google</button></form><% } else if (it.reauth === 'impossible') { %><p><%= it.noPasswordMessage %></p><p>Or set a password with <a href="/forgot">Forgot password</a>.</p><% } else if (it.reauth === 'password') { %><p>Enter your current password to sign out a session or forget a device.</p><% } %>
 <h2>Signed-in sessions</h2>
 <ul>
-<% it.sessions.forEach(function (s) { %><li><strong><%= s.label %></strong> · <%= s.method %> · signed in <%= s.createdAt %> · last active <%= s.lastSeenAt %><% if (s.current) { %> · <em>This browser</em><% } else if (it.reauth !== 'impossible') { %><form method="post" action="/account/sessions/revoke"><input type="hidden" name="_csrf" value="<%= it.csrf %>"><input type="hidden" name="ref" value="<%= s.ref %>"><%~ confirm() %><button type="submit">Sign out this session</button></form><% } %></li><% }) %>
+<% it.sessions.forEach(function (s) { %><li><strong><%= s.label %></strong> · <%= s.method %> · signed in <%= s.createdAt %> · last active <%= s.lastSeenAt %><% if (s.current) { %> · <em>This browser</em><% } else if (canAct) { %><form method="post" action="/account/sessions/revoke"><input type="hidden" name="_csrf" value="<%= it.csrf %>"><input type="hidden" name="ref" value="<%= s.ref %>"><%~ confirm() %><button type="submit">Sign out this session</button></form><% } %></li><% }) %>
 </ul>
-<% if (it.reauth !== 'impossible' && it.sessions.length > 1) { %><form method="post" action="/account/sessions/revoke-others"><input type="hidden" name="_csrf" value="<%= it.csrf %>"><%~ confirm() %><button type="submit">Sign out every other session</button></form><% } %>
+<% if (canAct && it.sessions.length > 1) { %><form method="post" action="/account/sessions/revoke-others"><input type="hidden" name="_csrf" value="<%= it.csrf %>"><%~ confirm() %><button type="submit">Sign out every other session</button></form><% } %>
 <form method="post" action="/logout?scope=all"><input type="hidden" name="_csrf" value="<%= it.csrf %>"><button type="submit">Sign out everywhere</button></form>
 <h2>Trusted devices</h2>
 <p>A trusted device only skips the per-network sign-in limit. Forgetting it does not sign it out.</p>
 <ul>
-<% it.devices.forEach(function (d) { %><li>Trusted since <%= d.since %><% if (d.current) { %> · <em>This browser</em><% } %><% if (it.reauth !== 'impossible') { %><form method="post" action="/account/devices/forget"><input type="hidden" name="_csrf" value="<%= it.csrf %>"><input type="hidden" name="device" value="<%= d.device %>"><%~ confirm() %><button type="submit">Forget this device</button></form><% } %></li><% }) %>
+<% it.devices.forEach(function (d) { %><li>Trusted since <%= d.since %><% if (d.current) { %> · <em>This browser</em><% } %><% if (canAct) { %><form method="post" action="/account/devices/forget"><input type="hidden" name="_csrf" value="<%= it.csrf %>"><input type="hidden" name="device" value="<%= d.device %>"><%~ confirm() %><button type="submit">Forget this device</button></form><% } %></li><% }) %>
 </ul>
-<% if (it.reauth !== 'impossible' && it.devices.length > 0) { %><form method="post" action="/account/devices/forget-others"><input type="hidden" name="_csrf" value="<%= it.csrf %>"><%~ confirm() %><button type="submit">Forget every other device</button></form><% } %>
+<% if (canAct && it.devices.length > 0) { %><form method="post" action="/account/devices/forget-others"><input type="hidden" name="_csrf" value="<%= it.csrf %>"><%~ confirm() %><button type="submit">Forget every other device</button></form><% } %>
 <p><a href="/">Back</a></p>

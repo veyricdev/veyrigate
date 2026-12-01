@@ -17,10 +17,14 @@ import { AuthorizeRequestContextService } from '../oauth/authorize/authorize-req
 import { AuditAction } from '../security/audit/audit-action.enum';
 import { MfaLoginService } from '../mfa/mfa-login.service';
 import { AuditService } from '../security/audit/audit.service';
-import { SessionService } from '../sessions/session.service';
+import { SessionService, type Session } from '../sessions/session.service';
 import { buildAuthorizeUrl, exchangeCode, type ProviderIdentity } from './federation.client';
 import { FederationError } from './federation.errors';
-import { FederationStateStore, type FederationLinkRecord } from './federation-state.store';
+import {
+  FederationStateStore,
+  type FederationLinkRecord,
+  type FederationReauthState,
+} from './federation-state.store';
 import {
   enabledProvider,
   FEDERATION_PROVIDERS,
@@ -60,6 +64,10 @@ export type CallbackOutcome =
   | { kind: 'signed_in'; sessionId: string; location: string }
   /** The provider returned `error` (e.g. access_denied): offer to go back to the login page. */
   | { kind: 'denied'; loginUrl: string }
+  /** Run 102 (D102.10): re-auth leg proved; the session is marked, 302 to the `/account/*` page. */
+  | { kind: 'reauthenticated'; location: string }
+  /** Run 102 (D102.10): the provider refused the re-auth leg: offer to go back to that page. */
+  | { kind: 'reauth_denied'; returnTo: string }
   /** Verified email of an existing local account (B5.3): set `idp_link`, 302 `/auth/link`. */
   | { kind: 'link_required'; linkToken: string }
   /** Run 89 (D89.14): the user has a second factor: MFA ticket cookie, 302 `/login/mfa`, no session. */
@@ -73,10 +81,15 @@ export type LinkOutcome =
   /** Password login succeeded but the link was refused (other user / duplicate): session, no link. */
   | { kind: 'not_linked'; sessionId: string; location: string }
   /**
-   * Run 89 (D89.14, DEBT-633): the account has a second factor: NOT linked (a password alone must not
-   * attach a new identity); MFA ticket to finish the sign-in, no session yet.
+   * Run 89 (D89.14) / run 102 (D102.2, DEBT-633): the account has a second factor: NOT linked yet (a
+   * password alone must not attach a new identity); MFA ticket carrying the link intent, no session.
    */
   | { kind: 'mfa'; ticketId: string };
+
+/** D102.12: the only pages a provider re-auth leg returns to (exact match, no prefix, no query). */
+const REAUTH_RETURN_TO: ReadonlySet<string> = new Set(['/account/sessions', '/account/mfa']);
+export const reauthReturnTo = (value: unknown): string =>
+  typeof value === 'string' && REAUTH_RETURN_TO.has(value) ? value : '/account/sessions';
 
 const resumeUrl = (requestId: string) => `/authorize?request_id=${encodeURIComponent(requestId)}`;
 /** `/login` fallback that still resumes the (only peeked) context. */
@@ -149,6 +162,50 @@ export class FederationService {
     });
   }
 
+  /**
+   * Run 102 (D102.7–D102.9, DEBT-622): begin a Google re-authentication leg of the live `session`
+   * (passwordless account with a Google identity). Google gets `max_age=0`; the callback demands a
+   * fresh `auth_time`. GitHub cannot be forced to re-authenticate (DEBT-183) => `reauth_required`.
+   * Any refusal happens before a state exists.
+   */
+  async startReauth(
+    name: string,
+    session: Session,
+    bindingCookie: string,
+    returnTo: unknown,
+  ): Promise<string> {
+    const provider = this.provider(name);
+    const back = reauthReturnTo(returnTo);
+    if (provider.name !== 'google') throw new FederationError('reauth_required', back);
+    if (
+      (await this.auth.hasPassword(session.userId)) ||
+      !(await this.identities.existsForUser(session.userId, 'google'))
+    ) {
+      throw new FederationError('reauth_unavailable', back);
+    }
+    const codeVerifier = generateToken();
+    const nonce = generateToken();
+    const reauthAfter = Date.now();
+    const state = await this.states.create({
+      kind: 'reauth',
+      provider: provider.name,
+      sessionRef: session.ref,
+      userId: session.userId,
+      returnTo: back,
+      codeVerifier,
+      nonce,
+      bindingHash: sha256(bindingCookie),
+      reauthAfter,
+    });
+    return buildAuthorizeUrl(provider, {
+      state,
+      nonce,
+      codeChallenge: deriveS256Challenge(codeVerifier),
+      redirectUri: this.redirectUri(provider.name),
+      reauthAfter,
+    });
+  }
+
   async callback(
     name: string,
     query: CallbackQuery,
@@ -168,6 +225,13 @@ export class FederationService {
         !provider.issuers.includes(query.iss))
     ) {
       throw new FederationError('invalid_state');
+    }
+    // D102.10: the kind comes from the server-side record, never from the request.
+    if (record.kind === 'reauth') {
+      // DEBT-721: every failure below renders in its `/account/*` context.
+      return this.reauthCallback(provider, record, query, cookies, audit).catch((err: unknown) => {
+        throw err instanceof FederationError ? new FederationError(err.code, record.returnTo) : err;
+      });
     }
     if (query.error !== undefined) {
       // The context was only peeked, so the user can still finish with another method.
@@ -334,9 +398,23 @@ export class FederationService {
       return this.linkFailed('credentials', loginUrl);
     }
     if (result.kind === 'mfa') {
-      // D89.14 / DEBT-633: never link on a password alone when the account has a second factor.
-      this.logger.warn('federation link failed: mfa_enrolled');
-      const ticketId = await this.mfaLogin.start(result.pending, resumeUrl(pending.requestId));
+      // D89.14 / D102.2 (DEBT-633): never link on a password alone when the account has a second
+      // factor: the intent rides in the MFA ticket (taken from the consumed pending link only) and
+      // `MfaLoginService.complete` links after step 2. Another user signed in => no intent at all.
+      const sameUser = result.pending.userId === pending.userId;
+      if (!sameUser) this.logger.warn('federation link failed: user_mismatch');
+      const ticketId = await this.mfaLogin.start(
+        result.pending,
+        resumeUrl(pending.requestId),
+        sameUser
+          ? {
+              userId: pending.userId,
+              provider: pending.provider,
+              providerId: pending.providerId,
+              email: pending.email,
+            }
+          : undefined,
+      );
       return { kind: 'mfa', ticketId };
     }
     const established = result;
@@ -372,6 +450,69 @@ export class FederationService {
       metadata: { provider: pending.provider },
     });
     return { kind: 'linked', ...signedIn };
+  }
+
+  /**
+   * D102.10/D102.11/D102.14: the re-auth leg never signs in, provisions, links or touches the
+   * session's `authTime`/`amr`. It proves (1) the SAME live session that started it, (2) the Google
+   * identity already attached to THAT user (an unknown sub or another user's never matches, whatever
+   * the email), (3) the user is not locked; then marks the session for 300 s.
+   */
+  private async reauthCallback(
+    provider: FederationProvider,
+    record: FederationReauthState,
+    query: CallbackQuery,
+    cookies: { session?: string },
+    audit: FederationAuditContext,
+  ): Promise<CallbackOutcome> {
+    if (query.error !== undefined) return { kind: 'reauth_denied', returnTo: record.returnTo };
+    if (!query.code) throw new FederationError('provider_unavailable');
+    const identity = await exchangeCode(provider, {
+      code: query.code,
+      codeVerifier: record.codeVerifier,
+      nonce: record.nonce,
+      redirectUri: this.redirectUri(provider.name),
+      reauthSince: record.reauthAfter,
+    });
+    const session =
+      cookies.session && constantTimeEqual(sha256(cookies.session), record.sessionRef)
+        ? await this.sessions.get(cookies.session)
+        : null;
+    if (!session || session.userId !== record.userId) {
+      return this.reauthFail(provider.name, 'session_mismatch', record.userId, audit);
+    }
+    const fi = await this.identities.findByProvider(provider.name, identity.providerId);
+    if (!fi || String(fi.userId) !== record.userId) {
+      return this.reauthFail(provider.name, 'identity_mismatch', record.userId, audit);
+    }
+    const user = await this.users.findById(record.userId);
+    if (!user || (user.lockedUntil && user.lockedUntil > new Date())) {
+      return this.reauthFail(provider.name, 'locked', record.userId, audit);
+    }
+    await this.sessions.markReauthenticated(session.ref);
+    return { kind: 'reauthenticated', location: record.returnTo };
+  }
+
+  /** `AUTH_REAUTH_FAILED` without email/sub/state (D102.14), then the fixed failure page. */
+  private async reauthFail(
+    provider: ProviderName,
+    reason: 'session_mismatch' | 'identity_mismatch' | 'locked',
+    userId: string,
+    audit: FederationAuditContext,
+  ): Promise<never> {
+    await this.audit.record({
+      actorType: 'system',
+      targetType: 'user',
+      targetId: userId,
+      action: AuditAction.AUTH_REAUTH_FAILED,
+      result: 'failure',
+      reason,
+      ip: audit.ip,
+      userAgent: audit.userAgent,
+      requestId: audit.requestId,
+      metadata: { provider, via: 'federation' },
+    });
+    throw new FederationError(reason === 'locked' ? 'account_locked' : 'reauth_failed');
   }
 
   private linkFailed(code: string, loginUrl: string): LinkOutcome {

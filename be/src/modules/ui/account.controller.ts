@@ -11,6 +11,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { IsOptional, IsString, Length } from 'class-validator';
+import { buildCsp } from '../../common/http/csp';
 import type { HttpReply, HttpRequest } from '../../common/http/http.types';
 import { AuthenticationService } from '../authentication/authentication.service';
 import { LoginThrottleService } from '../authentication/login-throttle.service';
@@ -24,7 +25,7 @@ import { SessionService, type Session } from '../sessions/session.service';
 import { CsrfGuard, CsrfService } from './csrf.service';
 import { HtmlExceptionFilter } from './html-exception.filter';
 import { revokeOneSession } from './session-revoke';
-import { ACCOUNT_REAUTH_WINDOW_MS, UiSessionHelper } from './ui-session.helper';
+import { UiSessionHelper } from './ui-session.helper';
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const OBJECT_ID_HEX = /^[0-9a-f]{24}$/;
@@ -352,7 +353,11 @@ export class AccountController {
       this.loginThrottle.listTrusted(session.userId),
       this.auth.hasPassword(session.userId),
     ]);
-    const fresh = session.authTime >= Date.now() - ACCOUNT_REAUTH_WINDOW_MS;
+    const fresh = await this.ui.isFresh(session);
+    // D102.13: passwordless + outside the window => "Confirm with Google" when possible; its POST
+    // 303s to Google, so this page's `form-action` gets that one origin (DEBT-084).
+    const google = !fresh && !hasPassword ? await this.ui.googleReauthOrigin(session.userId) : null;
+    if (google) reply.header('Content-Security-Policy', buildCsp({ formAction: [google] }));
     const thisDevice = this.loginThrottle.deviceHash(req);
     const rows = all
       .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
@@ -380,7 +385,7 @@ export class AccountController {
       sessions: rows,
       devices,
       // Which confirmation the forms carry: none (fresh), the password field, or none possible.
-      reauth: fresh ? 'fresh' : hasPassword ? 'password' : 'impossible',
+      reauth: fresh ? 'fresh' : hasPassword ? 'password' : google ? 'google' : 'impossible',
       noPasswordMessage: NO_PASSWORD_REAUTH,
       ...extra,
       csrf: this.csrf.token(this.ui.identity(req, reply)),

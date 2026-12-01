@@ -1,5 +1,6 @@
-import { test, expect, type Browser, type Page } from "@playwright/test";
-import { BE_PORT, DEV_SEED_EMAIL, DEV_SEED_PASSWORD, FE_PORT } from "../config/env";
+import { createHash } from "node:crypto";
+import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import { BE_PORT, DEV_SEED_EMAIL, DEV_SEED_PASSWORD, FE_PORT, ISSUER } from "../config/env";
 import {
   approveConsentUntil,
   captureTokenSecrets,
@@ -7,6 +8,7 @@ import {
   expectNoSecretsExposed,
   signInAtIdp,
 } from "./support/oidc";
+import { ageSessionAuthTime } from "./support/redis";
 
 /**
  * X4 (run 33, F21): federation end to end against the in-process mock Google of
@@ -186,4 +188,61 @@ test("federation: wrong password on the link page => generic failure, no claims,
   await expect(page.getByTestId("claims")).toHaveCount(0);
   expect(foreign).toEqual([]);
   await context.close();
+});
+
+/** `sess:{ref}` of the IdP session cookie of `context` (ref = sha256 of the cookie, never printed). */
+async function sessionRef(context: BrowserContext): Promise<string> {
+  const cookie = (await context.cookies(ISSUER)).find((c) => /idp_session$/.test(c.name));
+  expect(cookie, "IdP session cookie").toBeTruthy();
+  return createHash("sha256").update(cookie!.value, "utf8").digest("hex");
+}
+
+test("federation: Google-only account confirms with Google on /account/sessions (run 102, DEBT-622) => signs the other session out", async ({
+  browser,
+}) => {
+  const identity = { sub: `e2e-ra-${rand()}`, email: `e2e-ra-${rand()}@example.com` };
+
+  // Two browsers signed in with the same new Google identity (no password on the account).
+  const a = await freshPage(browser);
+  await openMockGoogle(a.page, identity);
+  await continueAtMock(a.page);
+  await approveConsentUntil(a.page, a.page.getByTestId("claim-sub"));
+  const b = await freshPage(browser);
+  await openMockGoogle(b.page, identity);
+  await continueAtMock(b.page);
+  await approveConsentUntil(b.page, b.page.getByTestId("claim-sub"));
+
+  // A's session ages past the 5' window (D88.18): only "Confirm with Google" is offered.
+  expect(await ageSessionAuthTime(await sessionRef(a.context), 360_000)).toBe(1);
+  await a.page.goto(`${ISSUER}/account/sessions`);
+  await expect(a.page.getByText("first confirm it is you with Google")).toBeVisible();
+  await expect(a.page.getByRole("button", { name: "Sign out every other session" })).toHaveCount(0);
+
+  // POST /auth/google/reauth => mock Google (form-action allows it) => back to /account/sessions.
+  await a.page.getByRole("button", { name: "Confirm with Google" }).click();
+  await a.page.waitForURL((url) => isMockGoogle(url) && url.pathname === "/authorize", {
+    waitUntil: "load",
+  });
+  await a.page.getByLabel("Subject").fill(identity.sub);
+  await a.page.getByLabel("Email", { exact: true }).fill(identity.email);
+  await continueAtMock(a.page);
+  await a.page.waitForURL((url) => isIdp(url) && url.pathname === "/account/sessions", {
+    waitUntil: "load",
+  });
+
+  await a.page.getByRole("button", { name: "Sign out every other session" }).click();
+  await a.page.waitForURL((url) => isIdp(url) && url.pathname === "/account/sessions" && url.search === "?done=others");
+  await expect(a.page.getByText("Every other session was signed out.")).toBeVisible();
+
+  // B is signed out, A is not.
+  await b.page.goto(`${ISSUER}/`);
+  await b.page.waitForURL((url) => isIdp(url) && (url.pathname === "/" || url.pathname === "/login"));
+  expect(new URL(b.page.url()).pathname).toBe("/login");
+  await a.page.goto(`${ISSUER}/`);
+  await a.page.waitForURL((url) => isIdp(url) && (url.pathname === "/" || url.pathname === "/login"));
+  expect(new URL(a.page.url()).pathname).toBe("/");
+  expect(a.foreign).toEqual([]);
+  expect(b.foreign).toEqual([]);
+  await a.context.close();
+  await b.context.close();
 });

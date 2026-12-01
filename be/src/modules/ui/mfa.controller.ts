@@ -16,6 +16,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { IsOptional, IsString, Length } from 'class-validator';
+import { buildCsp } from '../../common/http/csp';
 import type { HttpReply, HttpRequest } from '../../common/http/http.types';
 import type { AppConfig } from '../../config/configuration';
 import { RedisService } from '../../database/redis/redis.service';
@@ -41,7 +42,7 @@ import type { Session } from '../sessions/session.service';
 import { CsrfGuard, CsrfService } from './csrf.service';
 import { HtmlExceptionFilter } from './html-exception.filter';
 import { safeReturnTo } from './return-to';
-import { ACCOUNT_REAUTH_WINDOW_MS, UiSessionHelper } from './ui-session.helper';
+import { UiSessionHelper } from './ui-session.helper';
 
 class CodeDto {
   @IsOptional() @IsString() _csrf?: string;
@@ -150,6 +151,16 @@ export class MfaController {
         this.mfaLogin.clearTicketCookie(reply);
         this.sessionCookie.set(reply, result.sessionId);
         if (result.deviceToken) this.loginThrottle.setDeviceCookie(reply, result.deviceToken);
+        if (result.linkRefused) {
+          // D102.6: same page as `/auth/link` `not_linked` (signed in, identity not attached).
+          reply.header('Cache-Control', 'no-store');
+          return reply.status(HttpStatus.BAD_REQUEST).view('error.eta', {
+            title: 'Account not linked',
+            message: 'You are signed in, but the account could not be linked.',
+            actionUrl: safeReturnTo(result.returnTo, this.issuer),
+            actionLabel: 'Continue',
+          });
+        }
         return reply.redirect(safeReturnTo(result.returnTo, this.issuer), 303);
     }
   }
@@ -428,7 +439,10 @@ export class MfaController {
       this.mfa.state(session.userId),
       this.auth.hasPassword(session.userId),
     ]);
-    const fresh = session.authTime >= Date.now() - ACCOUNT_REAUTH_WINDOW_MS;
+    const fresh = await this.ui.isFresh(session);
+    // D102.13: passwordless + outside the window => "Confirm with Google" (form-action: Google).
+    const google = !fresh && !hasPassword ? await this.ui.googleReauthOrigin(session.userId) : null;
+    if (google) reply.header('Content-Security-Policy', buildCsp({ formAction: [google] }));
     reply.header('Cache-Control', 'no-store');
     reply.status(status);
     return reply.view('account-mfa.eta', {
@@ -438,6 +452,7 @@ export class MfaController {
       recoveryLeft: state.enrolled ? state.recoveryLeft : undefined,
       hasPassword,
       fresh,
+      google: !!google,
       noPasswordMessage: NO_PASSWORD_REAUTH,
       returnTo: back,
       error,
