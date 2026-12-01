@@ -75,3 +75,27 @@ Không có.
 ## Quan sát (không chặn)
 
 - Không mở DEBT mới. DEBT-724 💭 (400 trần, senior mở) xác nhận trên image: body rỗng, không header cache.
+
+## Retry 1 (D103.10, cross-spawn 7.1.2, GHSA-ghv9-86vm-4v8m): PASS
+
+Gate delta trên working tree chưa commit (`pnpm-workspace.yaml` + `pnpm-lock.yaml` + docs). cross-spawn chỉ nằm ở tooling dev (eslint, jest `jest-changed-files>execa@5.1.1`), nên gate tập trung vào lockfile/audit và các công cụ spawn qua nó. Gate đầy đủ trên code giữ nguyên kết quả ở trên.
+
+| Gate | Lệnh | Kết quả thực tế |
+|---|---|---|
+| Frozen + sha256 | `sha256sum pnpm-lock.yaml; pnpm install --frozen-lockfile; sha256sum pnpm-lock.yaml` | exit 0, "Lockfile passes supply-chain policies", "Lockfile is up to date"; sha256 `8d97b3a94c39…977d` trước = sau |
+| Audit high | `pnpm audit --audit-level high` | exit 0 |
+| Audit đầy đủ | `pnpm audit` | "No known vulnerabilities found" |
+| why | `pnpm why -r cross-spawn` | chỉ một gốc `cross-spawn@7.1.2` (eslint ×2 variation, execa); `grep -c "cross-spawn@7.0" pnpm-lock.yaml` = 0 |
+| Link thực | `readlink -f node_modules/.pnpm/{execa@5.1.1,eslint@10.15.0_*}/node_modules/cross-spawn` | cả 3 trỏ `cross-spawn@7.1.2` |
+| Typecheck ×4 | `pnpm typecheck` | fe-sso-test, e2e, fe-admin, be: Done, exit 0 |
+| Lint | `pnpm lint` | be, fe-admin, fe-sso-test Done, exit 0 (eslint chạy trên 7.1.2) |
+| Prettier be | `pnpm -C be exec prettier --check "src/**/*.ts" "test/**/*.ts"` | "All matched files use Prettier code style!" |
+| Unit be (jest) | `pnpm -C be test` | 69 suites, **1367/1367** |
+| Unit fe-admin | `pnpm -C fe-admin test` | 69 files, **1671/1671** (dist có sẵn, serve-mjs-risk chạy) |
+| Unit fe-sso-test | `pnpm -C fe-sso-test test` | 31 files, **269/269** |
+| Int (jest int) | `pnpm -C be test:int static-assets` | 1 suite, **12/12** |
+| E2E (Playwright webServer spawn trên Windows) | `pnpm -C e2e e2e tests/logout.spec.ts` | **2/2** passed (1.3m), 3 webServer boot + tắt sạch, không còn listener sau khi chạy |
+
+Quan sát (không chặn): virtual store local còn thư mục mồ côi `node_modules/.pnpm/cross-spawn@7.0.6` từ lần cài trước. Không gói nào link tới nó (kiểm bằng `readlink`, `.modules.yaml` chỉ có 7.1.2). CI cài mới nên không có; local sẽ mất khi `pnpm store prune`/cài lại sạch.
+
+Không chạy lại (ngoài phạm vi delta, không đổi code/runtime deps): build/image smoke, int FULL, E2E đầy đủ, X3, pentest, mutations. Tiếp: orchestrator commit + push + CI 9/9.

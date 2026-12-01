@@ -10,9 +10,13 @@ packages:
 # in a newer release => exact `<pkg>@<version>` below with GHSA, D-number and expiry date
 # (runbook-deploy §7, DEBT-698).
 minimumReleaseAge: 20160
-# No security exceptions in force (run 98 removed the run-83 ones, DEBT-697). A new one goes in
-# `minimumReleaseAgeExclude:` as an exact `<pkg>@<version>` with GHSA, D-number and expiry date
-# (runbook-deploy §7).
+# Security exceptions in force (runbook-deploy §7). Each entry: exact `<pkg>@<version>`, GHSA,
+# D-number, expiry date (the day the release turns 14 days old); remove it at the next bump after that.
+minimumReleaseAgeExclude:
+  # Run 103 (D103.10): GHSA-ghv9-86vm-4v8m (critical, cross-spawn >=7.0.0 <7.1.0, cmd.exe injection
+  # on Windows when spawning batch files). Dev/build tooling only (eslint, jest, ...; `--prod` why is
+  # empty for be and fe-admin). 7.1.2 published 2026-11-29T03:57Z; expires 2026-12-14 (DEBT-725).
+  - cross-spawn@7.1.2
 
 # Native postinstall builds we trust (transitive dep of the eslint resolver).
 allowBuilds:
@@ -59,6 +63,10 @@ overrides:
   # Run 103 (D103.4): 14.0.6 for GHSA-qxr8-q827-836c (moderate).
   'minimatch@>=7.0.0 <11.0.1': 11.0.5
   'glob@>=9.0.0 <14.0.6': 14.0.6
+  # Run 103 (D103.10): GHSA-ghv9-86vm-4v8m (cross-spawn >=7.0.0 <7.1.0, critical). 7.1.2 = 7.1.0 fix +
+  # 7.1.1 hardening (quoted command names, PATHEXT) + 7.1.2 fix for 7.1.1 breaking `%~dp0` in batch
+  # files found via PATH (cmd-shims). Drop once every parent resolves >=7.1.0 on its own (DEBT-725).
+  'cross-spawn@>=7.0.0 <7.1.0': 7.1.2
   # Run 96 (D96.7): @nestjs/platform-fastify 12.3.2 moves fastify to light-my-request 6.8.0, which
   # pulls ESM-only cookie@2; Jest on Node 22 cannot require() it, so every `app.inject()` unit test
   # breaks. 6.6.0 (2025-02-17) uses CJS cookie@1. Scoped to fastify>; only the test inject path uses

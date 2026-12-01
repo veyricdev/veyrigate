@@ -77,3 +77,20 @@ Không có.
 Lean already. Ship.
 
 Diff `serve.mjs` chỉ +3/-2 thực chất. Test thêm bằng một `it.each` 2 dòng dữ liệu. Harness T3 chỉ thêm `link?` và `identities` jest.fn, không có abstraction mới.
+
+## Delta retry 1 (D103.10, cross-spawn GHSA-ghv9-86vm-4v8m): PASS
+
+- **Theo runbook-deploy §7**:
+  - Advisory critical, mọi bản vá (7.1.0–7.1.2, phát hành 2026-11-28/29) đều < 14 ngày, nên đúng điều kiện ngoại lệ.
+  - `minimumReleaseAgeExclude` ghi đúng một version chính xác `cross-spawn@7.1.2`, kèm GHSA, D103.10, hạn và DEBT-725.
+  - Override được giới hạn trong dải `>=7.0.0 <7.1.0`.
+- **Lockfile**: chỉ đổi key override, `cross-spawn@7.0.6` ⇒ `7.1.2` (resolution + snapshot) và 3 tham chiếu (eslint ×2, execa 5.1.1). Không còn `cross-spawn@7.0.x`. Dependency của 7.1.2 (`which`, `path-key`, `shebang-command`) không đổi.
+- **Senior tự chạy**:
+  - `pnpm install --frozen-lockfile`: "Lockfile passes supply-chain policies", sha256 trước và sau như nhau (`8d97b3a9…`).
+  - `pnpm audit --audit-level high`: exit 0. `pnpm audit`: "No known vulnerabilities found".
+- **Image production**:
+  - `pnpm --filter ./be why cross-spawn --prod` và `--filter ./fe-admin` đều rỗng.
+  - `be/dist` và `fe-admin/dist` không chứa cross-spawn.
+  - Gói chỉ nằm trong tooling dev/build (eslint, jest), không có trong image.
+- **Chọn 7.1.2 là hợp lý**: đây là bản 7.1.x mới nhất. Bản này gồm bản vá chính (7.1.0), phần vá thêm cho các đường vòng (7.1.1) và sửa hồi quy `%~dp0` của 7.1.1, vốn làm hỏng cmd-shim `.bin/*.cmd` trên Windows dev. Vì bản nào cũng phải đi qua ngoại lệ, lấy bản mới nhất là đúng.
+- 💭 Hạn ghi 2026-12-14. 7.1.2 đủ 14 ngày lúc 2026-12-13T03:57Z, nên runbook ("ngày bản đó đủ 14 ngày") hiểu chặt là 12-13. Lệch theo hướng an toàn, vì entry chỉ bị gỡ ở lần bump sau ngày đó. Không cần sửa.
