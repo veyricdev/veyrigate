@@ -1,6 +1,6 @@
 # Summary — DEBT-633 + DEBT-622 (M8, federation & tài khoản) — ✅ PASS 2/2
 - Phạm vi: T1 tài khoản đã bật MFA giờ tự liên kết được Google/GitHub (ý định liên kết đi trong vé MFA, chỉ ghi FI sau bước 2 TOTP/mã khôi phục + re-check); T2 tài khoản không mật khẩu xác thực lại ở `/account/sessions|mfa` bằng Google (`POST /auth/google/reauth`, `max_age=0` + `auth_time` mới, dấu `sess_reauth` 300 s chỉ cho `/account/*`).
-- Commit: `<hash>` (code), docs close riêng.
+- Commit: `4cdf803` (code, CI #86 9/9 xanh), docs close riêng.
 - Bảo mật: ý định link chỉ từ pending link đã consume, đổi user ⇒ không link; DuplicateError ⇒ đăng nhập không link, lỗi khác ⇒ revoke phiên + 500; state `kind:'reauth'` không thể vào login/provision/link (record cũ không `kind` = login); callback reauth gắn đúng phiên (sha256 cookie), cùng user, FI Google của user, không khoá; `returnTo` tập chính xác; `authTime`/`amr` không đổi ⇒ `max_age` RP và cổng admin không bị ảnh hưởng; CSP `form-action` thêm origin Google chỉ khi hiện nút; audit `ACCOUNT_LINKED {provider,mfa}`, `AUTH_REAUTH_FAILED`.
 - Retry senior (3 🟡 sửa trong run): DEBT-720 `run84-email` so hiệu tập `rl:*`, DEBT-721 trang lỗi "Confirmation failed" có link về `/account/*`, DEBT-722 gộp template/helper.
 - Tester: mutation (b1) bỏ so khớp phiên cùng user sống sót ⇒ thêm int T2-11b (đỏ với mutant); (a1) lớp phòng thủ thứ hai không tới được qua HTTP ⇒ DEBT-723 💭.
