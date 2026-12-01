@@ -1,6 +1,6 @@
 # Summary — DEBT-719 + DEBT-701 + DEBT-724 (M8, bảo mật tài khoản & vận hành) — ✅ PASS 3/3
 - Phạm vi: T1 thư báo chủ tài khoản khi gắn danh tính federation mới (nhánh thường + nhánh MFA); T2 fe-admin session Redis qua Sentinel; T3 header A7 (CSP/nosniff/no-store/no-referrer) cho response 400 trần của Start.
-- Commit: `<hash>` (code), docs close riêng.
+- Commit: `867ee19` (code, CI #91 9/9 xanh), docs close riêng.
 - T1: gửi đúng sau `identities.link` thành công, tới email hiện tại trong DB, fire-and-forget (`Promise.resolve().then`, lỗi ⇒ `auth_mail` + log cố định, không đổi kết quả link); không gửi khi trùng/khác user/replay/provision; thư không chứa email/sub/IP/UA/token, escape HTML.
 - T2: env `SESSION_REDIS_SENTINELS`/`_SENTINEL_MASTER`/`_SENTINEL_PASSWORD`/`_USERNAME`/`_PASSWORD`/`_DB`/`_TLS`, đúng một trong URL|Sentinel; production bắt buộc ACL ≠ `default` + password + `_TLS` tường minh (`false` ⇒ WARN); `tls`+`sentinelTLS`+`enableTLSForSentinelMode`; runbook-deploy §7. Failover thật CHƯA chạy (D104.12 không duyệt — harness tạo container).
 - T3: `serve.mjs` bọc `app.fetch`, chỉ thêm header khi thiếu CSP (không đụng CSP nonce/asset `immutable`, không tạo lại Response).
